@@ -7,11 +7,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.os.UserHandle;
 import android.os.UserManager;
+import android.provider.Settings;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -109,6 +111,9 @@ public final class StandaloneProfileEngine {
                     dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY);
                 }
             } catch (Throwable ignored) {}
+            try {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES);
+            } catch (Throwable ignored) {}
 
             // Enable StandaloneBridgeActivity ONLY inside the Managed Profile so User 0 cross-profile intent resolves unambiguously!
             PackageManager pm = ctx.getPackageManager();
@@ -183,6 +188,71 @@ public final class StandaloneProfileEngine {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** Checks whether any secondary profile (e.g., Managed Profile) already exists on the device. */
+    public static UserHandle findSecondaryProfileHandle(Context ctx) {
+        try {
+            LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            if (la != null) {
+                for (UserHandle uh : la.getProfiles()) {
+                    if (TwinEngineClient.extractUserId(uh) > 0) {
+                        return uh;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
+            if (um != null) {
+                for (UserHandle uh : um.getUserProfiles()) {
+                    if (TwinEngineClient.extractUserId(uh) > 0) {
+                        return uh;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    public static boolean hasSecondaryProfile(Context ctx) {
+        return findSecondaryProfileHandle(ctx) != null;
+    }
+
+    /**
+     * Attempts to wake & repair an already-created Managed Profile whose Profile Owner
+     * never ran initializeManagedProfileOwner() by launching MainActivity inside that profile.
+     */
+    public static boolean tryRepairStuckProfile(Context ctx) {
+        try {
+            UserHandle profile = findSecondaryProfileHandle(ctx);
+            if (profile == null) return false;
+            LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            if (la == null) return false;
+            ComponentName cn = new ComponentName(ctx.getPackageName(), MainActivity.class.getName());
+            la.startMainActivity(cn, profile, null, null);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "tryRepairStuckProfile failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    /** Opens Android's Accounts / Work Profile settings so the user can remove a stuck DISABLED profile. */
+    public static boolean openWorkProfileRemovalSettings(Context ctx) {
+        String[] actions = new String[]{
+                Settings.ACTION_SYNC_SETTINGS,
+                Settings.ACTION_SETTINGS
+        };
+        for (String action : actions) {
+            try {
+                Intent i = new Intent(action);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        return false;
     }
 
     /** Checks if the device supports Android's built-in Managed Profile provisioning wizard. */

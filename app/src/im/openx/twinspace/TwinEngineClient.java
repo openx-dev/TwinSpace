@@ -101,6 +101,7 @@ public final class TwinEngineClient {
         public boolean helperOnline;
         public boolean standaloneProfileReady;
         public boolean runningInsideManagedProfile;
+        public boolean hasUnreadyProfile;
         public String helperVersion = "";
         public SpaceStatus cloneSpace;
         public SpaceStatus managedSpace;
@@ -197,6 +198,9 @@ public final class TwinEngineClient {
         if (!snap.helperOnline) {
             augmentFromLauncherAppsSdk(ctx, snap);
         }
+        snap.hasUnreadyProfile = !snap.helperOnline
+                && !snap.standaloneProfileReady
+                && (snap.managedSpace.exists || snap.cloneSpace.exists || StandaloneProfileEngine.hasSecondaryProfile(ctx));
 
         // 3. Build Installed App Catalog & Cloned Instance Matrix (Pure Third-Party Apps Only)
         PackageManager pm = ctx.getPackageManager();
@@ -227,23 +231,41 @@ public final class TwinEngineClient {
             } catch (Throwable ignored) {
             }
 
-            if (snap.cloneSpace.exists && snap.cloneSpace.packages.contains(pkg)) {
-                entry.cloneUserId = snap.cloneSpace.userId;
-                entry.clonePid = snap.cloneSpace.runningPids.getOrDefault(pkg, 0);
-                snap.clonedInstances.add(makeInstance(entry, snap.cloneSpace));
-            }
-            if (snap.managedSpace.exists && snap.managedSpace.packages.contains(pkg)) {
-                entry.managedUserId = snap.managedSpace.userId;
-                entry.managedPid = snap.managedSpace.runningPids.getOrDefault(pkg, 0);
-                snap.clonedInstances.add(makeInstance(entry, snap.managedSpace));
-            }
-            if (snap.privateSpace.exists && snap.privateSpace.packages.contains(pkg)) {
-                entry.privateUserId = snap.privateSpace.userId;
-                entry.privatePid = snap.privateSpace.runningPids.getOrDefault(pkg, 0);
-                snap.clonedInstances.add(makeInstance(entry, snap.privateSpace));
-            }
+            attachClonedSpaces(entry, snap);
             seen.put(pkg, entry);
         }
+
+        // Fallback via LauncherApps for primary user (crucial on StepOS if GET_INSTALLED_APPS is denied!)
+        try {
+            LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            if (la != null) {
+                List<LauncherActivityInfo> primaryActs = la.getActivityList(null, android.os.Process.myUserHandle());
+                if (primaryActs != null) {
+                    for (LauncherActivityInfo info : primaryActs) {
+                        String pkg = info.getComponentName().getPackageName();
+                        if (ctx.getPackageName().equals(pkg) || seen.containsKey(pkg)) continue;
+                        ApplicationInfo ai = info.getApplicationInfo();
+                        if (isSystemOrBuiltInApp(ai, pkg)) {
+                            snap.cloneSpace.packages.remove(pkg);
+                            snap.managedSpace.packages.remove(pkg);
+                            snap.privateSpace.packages.remove(pkg);
+                            continue;
+                        }
+                        AppEntry entry = new AppEntry();
+                        entry.packageName = pkg;
+                        CharSequence lb = info.getLabel();
+                        entry.label = lb != null ? lb.toString() : pkg;
+                        entry.category = UiKit.classifyAppCategory(pkg, entry.label);
+                        entry.isSystemApp = false;
+                        try {
+                            entry.icon = info.getIcon(0);
+                        } catch (Throwable ignored) {}
+                        attachClonedSpaces(entry, snap);
+                        seen.put(pkg, entry);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
 
         // Also include any cloned package in a locked/quiet space whose icon comes from PM getApplicationInfo
         addRemainingSpacePackages(ctx, pm, snap.cloneSpace, seen, snap.clonedInstances);
@@ -266,6 +288,25 @@ public final class TwinEngineClient {
             }
         });
         return snap;
+    }
+
+    private static void attachClonedSpaces(AppEntry entry, EngineSnapshot snap) {
+        String pkg = entry.packageName;
+        if (snap.cloneSpace.exists && snap.cloneSpace.packages.contains(pkg)) {
+            entry.cloneUserId = snap.cloneSpace.userId;
+            entry.clonePid = snap.cloneSpace.runningPids.getOrDefault(pkg, 0);
+            snap.clonedInstances.add(makeInstance(entry, snap.cloneSpace));
+        }
+        if (snap.managedSpace.exists && snap.managedSpace.packages.contains(pkg)) {
+            entry.managedUserId = snap.managedSpace.userId;
+            entry.managedPid = snap.managedSpace.runningPids.getOrDefault(pkg, 0);
+            snap.clonedInstances.add(makeInstance(entry, snap.managedSpace));
+        }
+        if (snap.privateSpace.exists && snap.privateSpace.packages.contains(pkg)) {
+            entry.privateUserId = snap.privateSpace.userId;
+            entry.privatePid = snap.privateSpace.runningPids.getOrDefault(pkg, 0);
+            snap.clonedInstances.add(makeInstance(entry, snap.privateSpace));
+        }
     }
 
     private static void addRemainingSpacePackages(

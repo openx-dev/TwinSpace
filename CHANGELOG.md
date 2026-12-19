@@ -1,5 +1,14 @@
 # 更新日志 (CHANGELOG)
 
+## [3.1.0] - 2026-12-19
+
+### Android 16 工作资料激活死锁彻底修复与体验升级
+- **修复 Android 12–16 工作资料激活卡死（致命问题）**：新增 [ProvisioningActivity](app/src/im/openx/twinspace/ProvisioningActivity.java)，完整实现 `ACTION_GET_PROVISIONING_MODE`、`ACTION_ADMIN_POLICY_COMPLIANCE`（带 `BIND_DEVICE_ADMIN` 权限）、`ACTION_PROVISIONING_SUCCESSFUL` 与 `ACTION_MANAGED_PROFILE_PROVISIONED` 回调，彻底解决 Android 16 / StepOS Build 36 上工作资料永久卡在 `FLAG_DISABLED (provisioningState=3)` 的激活死锁。
+- **修复 StepOS 第三方应用列表缺失问题**：声明并主动申请 `com.android.permission.GET_INSTALLED_APPS`，同时在 `TwinEngineClient` 中增加主用户 `LauncherApps.getActivityList` 兜底枚举，即使隐私权限未授予也能完整显示所有可双开应用。
+- **残留/未激活空间自动检测与一键修复**：当检测到系统存在未完成初始化的残留工作资料时，顶部状态胶囊与首页卡片自动提示「需修复空间」，支持一键唤醒修复或直达系统设置清理残留工作资料。
+- **修复独立模式 UI 状态错配**：独立模式下已双开的应用在「添加分身」列表中正确显示「打开」与「管理空间」按钮，不再重复显示 `+ 双开`。
+- **完善工作资料初始化权限**：初始化 Profile Owner 时同步清除 `DISALLOW_DEBUGGING_FEATURES` 限制，方便开发者调试与诊断。
+
 ## [3.0.0] - 2026-12-17
 
 ### 首个开源公开版本（双影空间 / TwinSpace）

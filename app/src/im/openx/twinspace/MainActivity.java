@@ -6,6 +6,7 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -48,6 +49,8 @@ public final class MainActivity extends Activity {
     private static final int TAB_ADVISOR = 3;
     private static final int REQ_PROVISION_MANAGED = 9101;
     private static final int REQ_STANDALONE_OP = 9102;
+    private static final int REQ_PERM_GET_APPS = 9103;
+    private static final String PERM_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS";
 
     private final ExecutorService bgPool = Executors.newCachedThreadPool();
 
@@ -122,7 +125,11 @@ public final class MainActivity extends Activity {
         statusPillView.setBackground(UiKit.rippleSurface(UiKit.BG_CARD, UiKit.STROKE_CARD, dp(1), dp(16)));
         statusPillView.setOnClickListener(v -> {
             if (snapshot != null && !snapshot.helperOnline && !snapshot.standaloneProfileReady) {
-                promptActivateStandaloneEngine(null);
+                if (snapshot.hasUnreadyProfile) {
+                    promptRepairStuckProfile();
+                } else {
+                    promptActivateStandaloneEngine(null);
+                }
             } else {
                 refreshAll(true);
             }
@@ -181,7 +188,27 @@ public final class MainActivity extends Activity {
 
         setContentView(root);
         renderBottomNav();
+        ensureGetInstalledAppsPermission();
         refreshAll(false);
+    }
+
+    private void ensureGetInstalledAppsPermission() {
+        try {
+            getPackageManager().getPermissionInfo(PERM_GET_INSTALLED_APPS, 0);
+            if (checkSelfPermission(PERM_GET_INSTALLED_APPS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{PERM_GET_INSTALLED_APPS}, REQ_PERM_GET_APPS);
+            }
+        } catch (Throwable ignored) {
+            // Standard AOSP device without OEM GET_INSTALLED_APPS permission
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERM_GET_APPS) {
+            refreshAll(false);
+        }
     }
 
     @Override
@@ -279,6 +306,10 @@ public final class MainActivity extends Activity {
                     statusPillView.setText("● 独立引擎就绪");
                     statusPillView.setTextColor(0xFF34D399);
                     statusPillView.setBackground(UiKit.rippleSurface(0xFF0A2E24, 0xFF10B981, dp(1), dp(16)));
+                } else if (snap.hasUnreadyProfile) {
+                    statusPillView.setText("● 需修复空间");
+                    statusPillView.setTextColor(0xFFFCA5A5);
+                    statusPillView.setBackground(UiKit.rippleSurface(0xFF3B1219, 0xFFEF4444, dp(1), dp(16)));
                 } else {
                     statusPillView.setText("● 激活独立引擎");
                     statusPillView.setTextColor(0xFFFBBF24);
@@ -311,6 +342,42 @@ public final class MainActivity extends Activity {
             loadingBox.addView(tv);
             contentContainer.addView(loadingBox);
             return;
+        }
+
+        if (snapshot.runningInsideManagedProfile) {
+            LinearLayout insideCard = makeCard(0xFF0B2520, 0xFF10B981);
+            TextView it = new TextView(this);
+            it.setText("✓ 当前处于独立分身空间（Profile Owner 已激活）");
+            it.setTextColor(0xFF34D399);
+            it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            it.setTypeface(Typeface.DEFAULT_BOLD);
+            insideCard.addView(it);
+            TextView idesc = new TextView(this);
+            idesc.setText("双影独立分身引擎已完成初始化。请返回主空间桌面的「双影空间」管理与一键多开应用。");
+            idesc.setTextColor(UiKit.TEXT_SECONDARY);
+            idesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            idesc.setPadding(0, dp(4), 0, 0);
+            insideCard.addView(idesc);
+            contentContainer.addView(insideCard);
+        } else if (snapshot.hasUnreadyProfile) {
+            LinearLayout repairCard = makeCard(0xFF2A1215, 0xFFEF4444);
+            TextView rt = new TextView(this);
+            rt.setText("⚠️ 检测到残留/未激活的工作资料空间");
+            rt.setTextColor(0xFFFCA5A5);
+            rt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            rt.setTypeface(Typeface.DEFAULT_BOLD);
+            repairCard.addView(rt);
+            TextView rdesc = new TextView(this);
+            rdesc.setText("系统存在未完成初始化的工作资料，导致无法直接创建新分身。点击下方按钮一键修复或前往系统设置移除残留工作资料后重新激活。");
+            rdesc.setTextColor(UiKit.TEXT_SECONDARY);
+            rdesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            rdesc.setLineSpacing(dp(2), 1.05f);
+            rdesc.setPadding(0, dp(5), 0, dp(10));
+            repairCard.addView(rdesc);
+            TextView rBtn = makePrimaryButton("一键修复 / 清理残留空间", 0xFFDC2626, 0xFFEA580C);
+            rBtn.setOnClickListener(v -> promptRepairStuckProfile());
+            repairCard.addView(rBtn);
+            contentContainer.addView(repairCard);
         }
 
         if (currentTab == TAB_MY_CLONES) {
@@ -854,8 +921,12 @@ public final class MainActivity extends Activity {
             meta.addView(subTv);
             row.addView(meta);
 
-            // Right side: 1-Tap Quick Twin button + "多空间" Sheet button (clean, zero clipping!)
-            if (app.cloneUserId <= 0) {
+            // Right side: 1-Tap Quick Twin (or Open when already cloned in standalone/clone space) + "更多/管理"
+            final int activeClonedUid = snapshot.helperOnline
+                    ? app.cloneUserId
+                    : (app.managedUserId > 0 ? app.managedUserId : app.cloneUserId);
+
+            if (activeClonedUid <= 0) {
                 TextView quickTwin = new TextView(this);
                 quickTwin.setText("+ 双开");
                 quickTwin.setTextColor(Color.WHITE);
@@ -865,11 +936,26 @@ public final class MainActivity extends Activity {
                 quickTwin.setBackground(UiKit.rippleSurface(UiKit.ACCENT_CLONE, 0, 0, dp(12)));
                 quickTwin.setOnClickListener(v -> performCloneApp(snapshot.cloneSpace.userId, "clone", app));
                 row.addView(quickTwin);
+            } else {
+                TextView quickOpen = new TextView(this);
+                quickOpen.setText("打开");
+                quickOpen.setTextColor(Color.WHITE);
+                quickOpen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                quickOpen.setTypeface(Typeface.DEFAULT_BOLD);
+                quickOpen.setPadding(dp(13), dp(7), dp(13), dp(7));
+                quickOpen.setBackground(UiKit.rippleSurface(UiKit.ACCENT_BRAND, 0, 0, dp(12)));
+                quickOpen.setOnClickListener(v -> {
+                    boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, activeClonedUid, app.packageName, false);
+                    if (!ok) {
+                        Toast.makeText(MainActivity.this, "无法直接唤醒，请检查分身空间是否处于休眠状态", Toast.LENGTH_SHORT).show();
+                    }
+                });
+                row.addView(quickOpen);
             }
 
             TextView moreSpaceBtn = new TextView(this);
-            moreSpaceBtn.setText(app.cloneUserId > 0 ? "管理空间" : "更多 ▾");
-            moreSpaceBtn.setTextColor(app.cloneUserId > 0 ? 0xFF93C5FD : UiKit.TEXT_SECONDARY);
+            moreSpaceBtn.setText(activeClonedUid > 0 ? "管理空间" : "更多 ▾");
+            moreSpaceBtn.setTextColor(activeClonedUid > 0 ? 0xFF93C5FD : UiKit.TEXT_SECONDARY);
             moreSpaceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             moreSpaceBtn.setTypeface(Typeface.DEFAULT_BOLD);
             moreSpaceBtn.setPadding(dp(11), dp(7), dp(11), dp(7));
@@ -1321,8 +1407,18 @@ public final class MainActivity extends Activity {
         if (requestCode == REQ_PROVISION_MANAGED) {
             if (resultCode == RESULT_OK) {
                 Toast.makeText(this, "独立分身引擎已永久激活，正在初始化空间...", Toast.LENGTH_SHORT).show();
+                contentContainer.postDelayed(() -> refreshAll(false), 900);
+            } else {
+                pendingStandaloneCloneApp = null;
+                contentContainer.postDelayed(() -> {
+                    refreshAll(false);
+                    if (StandaloneProfileEngine.hasSecondaryProfile(this) && !StandaloneProfileEngine.isStandaloneReady(this)) {
+                        promptRepairStuckProfile();
+                    } else {
+                        Toast.makeText(this, "未完成独立空间激活（已取消或系统已存在工作资料）", Toast.LENGTH_LONG).show();
+                    }
+                }, 400);
             }
-            contentContainer.postDelayed(() -> refreshAll(false), 900);
         } else if (requestCode == REQ_STANDALONE_OP) {
             String msg = data != null ? data.getStringExtra(StandaloneProfileEngine.EXTRA_RESULT_MSG) : null;
             if (msg != null && !msg.isEmpty()) {
@@ -1334,7 +1430,32 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void promptRepairStuckProfile() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("修复独立分身空间")
+                .setMessage("检测到本机已存在一个未完成初始化的工作资料空间（可能是旧版本中断或系统限制导致）。\n\n"
+                        + "• 方式 1：点击「尝试自动修复」立即唤醒并完成初始化；\n"
+                        + "• 方式 2：若该工作资料被系统锁定为禁用状态，点击「前往系统设置」找到「工作资料 / 账号」将其移除，随后返回双影空间即可 3 秒重新激活。")
+                .setPositiveButton("尝试自动修复", (d, w) -> {
+                    boolean launched = StandaloneProfileEngine.tryRepairStuckProfile(this);
+                    if (launched) {
+                        Toast.makeText(this, "已唤醒工作空间，正在完成自动初始化...", Toast.LENGTH_SHORT).show();
+                        contentContainer.postDelayed(() -> refreshAll(false), 1200);
+                    } else {
+                        Toast.makeText(this, "该残留工作资料处于系统禁用状态，请在设置中移除后重新激活", Toast.LENGTH_LONG).show();
+                        StandaloneProfileEngine.openWorkProfileRemovalSettings(this);
+                    }
+                })
+                .setNeutralButton("前往系统设置", (d, w) -> StandaloneProfileEngine.openWorkProfileRemovalSettings(this))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void promptActivateStandaloneEngine(final TwinEngineClient.AppEntry appAfterActivate) {
+        if (snapshot != null && snapshot.hasUnreadyProfile) {
+            promptRepairStuckProfile();
+            return;
+        }
         if (!StandaloneProfileEngine.canProvisionManagedProfile(this)) {
             Toast.makeText(this, "当前系统不支持独立工作空间配置", Toast.LENGTH_LONG).show();
             return;
