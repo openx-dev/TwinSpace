@@ -1,5 +1,10 @@
 # 更新日志 (CHANGELOG)
 
+## [3.1.1] - 2026-12-19
+
+### 修复桌面自动反复出现多余「双影空间」分身图标问题
+- **彻底隐藏工作资料内的重复入口**：在 `StandaloneProfileEngine.initializeManagedProfileOwner()` 完成初始化后，自动禁用 Managed Profile 内部的 `MainActivity` 桌面入口（`StandaloneBridgeActivity` / `ProvisioningActivity` / `TwinDeviceAdminReceiver` 仍保持活跃），主空间（User 0）仅保留唯一一个「双影空间」图标，彻底根除“删除多开双影空间图标后又自动重新生成”的问题。
+
 ## [3.1.0] - 2026-12-19
 
 ### Android 16 工作资料激活死锁彻底修复与体验升级

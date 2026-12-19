@@ -140,6 +140,19 @@ public final class StandaloneProfileEngine {
 
             // Hide redundant system app icons inside the Managed Profile to keep launcher spotless
             purgeSystemAppsInManagedProfile(ctx);
+
+            // Hide TwinSpace's own duplicate MainActivity launcher icon inside the Managed Profile!
+            // StandaloneBridgeActivity, ProvisioningActivity, and TwinDeviceAdminReceiver remain active,
+            // while User 0 keeps the single clean "双影空间" home screen icon (zero phantom duplicate icon!).
+            try {
+                pm.setComponentEnabledSetting(
+                        new ComponentName(ctx, MainActivity.class),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                );
+            } catch (Throwable t) {
+                Log.w(TAG, "Disable MainActivity in Managed Profile skipped: " + t.getMessage());
+            }
             Log.i(TAG, "Standalone Managed Profile initialized successfully!");
         } catch (Throwable t) {
             Log.e(TAG, "initializeManagedProfileOwner error: " + t.getMessage(), t);
