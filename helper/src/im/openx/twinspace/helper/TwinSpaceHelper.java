@@ -34,7 +34,7 @@ import java.util.regex.Pattern;
  */
 public final class TwinSpaceHelper {
     public static final int PORT = 29528;
-    public static final String VERSION = "1.2.1-standalone-android16";
+    public static final String VERSION = "1.2.2-standalone-android16";
 
     private static final Pattern USER_LINE_PATTERN = Pattern.compile(
             "id=(\\d+),\\s*name=([^,]*),\\s*type=([^,]*),\\s*flags=([^\\s\\(]+)(.*)"
@@ -238,8 +238,8 @@ public final class TwinSpaceHelper {
             boolean running = body.optBoolean("running", true);
             if (userId <= 0) throw new IllegalArgumentException("Cannot stop owner user 0");
             ShellResult r = running
-                    ? execShell("am start-user -w " + userId)
-                    : execShell("am stop-user -f " + userId);
+                    ? execShell("timeout 4 am start-user -w " + userId)
+                    : execShell("timeout 4 am stop-user -f " + userId);
             boolean ok = r.code == 0 && !r.out.contains("Error:") && !r.out.contains("SecurityException");
             if (running && ok) {
                 purgeSystemLauncherAppsFromUser(userId);
@@ -250,7 +250,7 @@ public final class TwinSpaceHelper {
             o.put("running", running);
             o.put("output", r.out);
             if (!ok) {
-                o.put("error", r.out.trim());
+                o.put("error", r.out.trim().isEmpty() ? "空间处于系统休眠或密码锁定状态，请先解锁" : r.out.trim());
             }
             return o;
         }
