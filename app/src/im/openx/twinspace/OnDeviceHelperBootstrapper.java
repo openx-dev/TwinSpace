@@ -43,7 +43,7 @@ import java.util.Set;
  */
 public final class OnDeviceHelperBootstrapper {
     private static final String TAG = "TwinSpaceBootstrap";
-    public static final String EXPECTED_HELPER_VERSION = "1.2.0-standalone-android16";
+    public static final String EXPECTED_HELPER_VERSION = "1.2.1-standalone-android16";
     public static final String HELPER_PING_URL = "http://127.0.0.1:29528/ping";
     private static final String ASSET_HELPER_JAR = "twinspace_helper.dex.jar";
 

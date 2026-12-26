@@ -14,9 +14,10 @@
 | **ADB / Shizuku 命令行** | `pm install-existing --user N` | 原生隔离、零拷贝 | 依赖电脑/Wi-Fi 调试激活，手机重启后失效 |
 | **Managed Profile Owner（本项目核心）** | `DevicePolicyManager` 工作资料管理员 | **100% 离线独立、零 Root、零改包、重启永久有效、原生安全** | 仅需首次 3 秒系统授权；单 Profile 支持双开（可扩展） |
 
-**TwinSpace v3.2.0** 采用 **「原生独立引擎 + 端侧免电脑自举多空间引擎」** 的双擎协同架构：
-- **默认独立模式（Standalone Mode）**：利用 Android 官方 `DevicePolicyManager`（配合 `ProvisioningActivity` 完整适配 Android 12–16 合规回调）创建并接管独立 Managed Profile，**零电脑、零 Wi-Fi、零 ADB、零 Root**，重启手机永久保留，默认开启跨空间联系人检索以兼容 WhatsApp 等社交应用。
-- **端侧自举多空间模式（Multi-Space Helper Mode）**：APK 内置 `twinspace_helper.dex.jar`，通过 `OnDeviceHelperBootstrapper` 与 `BootReceiver` 在开机或启动时自动零弹窗拉起本地 `127.0.0.1:29528` `TwinSpaceHelper`（uid=2000），无需连接电脑即可使用原生 `CLONE`（共享主相册与通讯录，适合小红书/WhatsApp/微信副号）、`MANAGED` 与 `PRIVATE` 三大分身空间。
+**TwinSpace v3.2.1** 采用 **「原生独立引擎 + 端侧免电脑自举多空间引擎 + 主空间官方并行兼容层」** 的协同架构：
+- **默认独立模式（Standalone Mode）**：利用 Android 官方 `DevicePolicyManager`（配合 `ProvisioningActivity` 完整适配 Android 12–16 合规回调）创建并接管独立 Managed Profile，**零电脑、零 Wi-Fi、零 ADB、零 Root**，重启手机永久保留，默认开启跨空间联系人检索以兼容通讯类应用。
+- **端侧自举多空间模式（Multi-Space Helper Mode）**：APK 内置 `twinspace_helper.dex.jar`，通过 `OnDeviceHelperBootstrapper` 与 `BootReceiver` 在开机或启动时自动零弹窗拉起本地 `127.0.0.1:29528` `TwinSpaceHelper`（uid=2000），无需连接电脑即可使用原生 `CLONE`（共享主相册与通讯录，适合小红书/微信副号）、`MANAGED` 与 `PRIVATE` 三大分身空间。
+- **主空间官方并行兼容层（OEM Cross-User Compatibility Layer）**：针对部分定制 Android 16 固件在副用户空间（`User 10/11/12`）调用 `PackageManager.getInstalledPackages(0)` 时因系统层跨用户权限校验缺失抛出 `SecurityException: INTERACT_ACROSS_USERS`（导致 WhatsApp 注册预检报错「无法连接，请稍后重试」）的问题，TwinSpace 自动识别固件环境并无缝纳管主空间（`User 0`）官方并行包体（`com.whatsapp.w4b`），在保持 100% 官方原版签名零封号的前提下实现双账号独立并行、主副号同屏双开与桌面角标直达。
 
 ---
 

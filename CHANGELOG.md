@@ -1,5 +1,17 @@
 # 更新日志 (CHANGELOG)
 
+## [3.2.1] - 2026-12-26
+
+### 修复定制 Android 16 系统下双开 WhatsApp 注册报错「无法连接，请稍后重试」问题
+- **根因定位（系统跨用户 `PackageManager` 权限异常）**：部分定制 Android 16 固件在 `system_server` 记录 `OP_QUERY_ALL_PACKAGES (91)` 权限轨迹时，未清理 Binder 调用者身份即直接向 `User 0` 查询 `getApplicationInfo`，导致副用户空间（`User 10/11/12`）内的任何第三方应用调用 `PackageManager.getInstalledPackages(0)` 时均抛出 `SecurityException: INTERACT_ACROSS_USERS`。WhatsApp 在提交手机号预检（`/v2/exist`）阶段未捕获该非标准系统异常，从而直接中断网络请求并弹出「无法连接，请稍后重试」。
+- **内置 WhatsApp 主空间官方零封号双开兼容引擎**：
+  - 自动识别存在副用户 `getInstalledPackages` 跨用户异常的固件环境，自动淘汰副用户下无法完成注册的失效 WhatsApp 镜像桩，避免误触报错；
+  - 无缝纳管主空间（`User 0`）官方并行版包体（`com.whatsapp.w4b`，官方原版签名，支持普通个人手机号直接登录聊天、独立图标、独立通知、主副号同屏双开及桌面「`2`」角标快捷方式），彻底规避副用户跨空间权限缺陷与改包重签名封号风控；
+  - 同时提供一键直达主 WhatsApp 原生「双账号同登」引导。
+- **桌面与列表纯净度加固**：
+  - 将用户态安装的 Google 基础服务框架（`com.google.android.gms` / `com.google.android.gsf` 等）纳入系统基础设施过滤名单，防止污染「我的分身」与「添加分身」列表；
+  - 修复 `TwinSpaceHelper` `/set_space_running` 对休眠锁定的私密空间（Quiet Mode）执行 `am start-user` 时未校验标准输出 `Error:` 的状态误判问题，并修复 `ProxyLaunchActivity` 对 `User 0` 并行分身桌面快捷方式的启动支持。
+
 ## [3.2.0] - 2026-12-26
 
 ### 免电脑自举双引擎架构升级 & 小红书 / WhatsApp 等多 Split 应用双开修复

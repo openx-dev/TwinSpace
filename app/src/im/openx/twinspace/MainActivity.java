@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
@@ -407,9 +408,15 @@ public final class MainActivity extends Activity {
         fRowLp.bottomMargin = dp(12);
         filterRow.setLayoutParams(fRowLp);
 
+        int companionCloneExtra = 0;
+        for (TwinEngineClient.ClonedInstance ci : snapshot.clonedInstances) {
+            if (ci.isOfficialCompanion && "clone".equals(ci.spaceKey)) {
+                companionCloneExtra++;
+            }
+        }
         int cAll = snapshot.clonedInstances.size() - (vaultLocked ? snapshot.privateSpace.packages.size() : 0);
         if (cAll < 0) cAll = 0;
-        int cClone = snapshot.cloneSpace.packages.size();
+        int cClone = snapshot.cloneSpace.packages.size() + companionCloneExtra;
         int cWork = snapshot.managedSpace.packages.size();
         int cPriv = snapshot.privateSpace.packages.size();
 
@@ -547,7 +554,15 @@ public final class MainActivity extends Activity {
             infoCol.addView(titleRow);
 
             TextView stateTv = new TextView(this);
-            if (!ci.spaceRunning) {
+            if (ci.isOfficialCompanion) {
+                if (ci.runningPid > 0) {
+                    stateTv.setText("● 正在运行 · 主空间官方双开零封号");
+                    stateTv.setTextColor(0xFF34D399);
+                } else {
+                    stateTv.setText("官方独立双开就绪 · 点击秒开");
+                    stateTv.setTextColor(0xFF6EE7B7);
+                }
+            } else if (!ci.spaceRunning) {
                 stateTv.setText("🌙 免打扰休眠中 · 点击自动唤醒");
                 stateTv.setTextColor(0xFF93C5FD);
             } else if (ci.runningPid > 0) {
@@ -904,6 +919,7 @@ public final class MainActivity extends Activity {
             meta.addView(lb);
 
             List<String> activeSpaces = new ArrayList<>();
+            if (app.companionTwinActive) activeSpaces.add("官方独立双开已开启");
             if (app.cloneUserId > 0) activeSpaces.add("双开已开启");
             if (app.managedUserId > 0) activeSpaces.add("工作已开启");
             if (app.privateUserId > 0) activeSpaces.add("私密已开启");
@@ -921,12 +937,16 @@ public final class MainActivity extends Activity {
             meta.addView(subTv);
             row.addView(meta);
 
-            // Right side: 1-Tap Quick Twin (or Open when already cloned in standalone/clone space) + "更多/管理"
-            final int activeClonedUid = snapshot.helperOnline
+            // Right side: 1-Tap Quick Twin (or Open when already cloned in standalone/clone/companion space) + "更多/管理"
+            final boolean isCompanionReady = app.companionTwinActive;
+            final int activeClonedUid = isCompanionReady ? 0 : (snapshot.helperOnline
                     ? app.cloneUserId
-                    : (app.managedUserId > 0 ? app.managedUserId : app.cloneUserId);
+                    : (app.managedUserId > 0 ? app.managedUserId : app.cloneUserId));
+            final String launchTargetPkg = isCompanionReady
+                    ? TwinEngineClient.PKG_WHATSAPP_COMPANION
+                    : app.packageName;
 
-            if (activeClonedUid <= 0) {
+            if (!isCompanionReady && activeClonedUid <= 0) {
                 TextView quickTwin = new TextView(this);
                 quickTwin.setText("+ 双开");
                 quickTwin.setTextColor(Color.WHITE);
@@ -946,7 +966,7 @@ public final class MainActivity extends Activity {
                 quickOpen.setBackground(UiKit.rippleSurface(UiKit.ACCENT_BRAND, 0, 0, dp(12)));
                 quickOpen.setOnClickListener(v -> {
                     bgPool.submit(() -> {
-                        final boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, activeClonedUid, app.packageName, false);
+                        final boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, activeClonedUid, launchTargetPkg, false);
                         runOnUiThread(() -> {
                             if (!ok) {
                                 Toast.makeText(MainActivity.this, "无法直接唤醒，请检查分身空间是否处于休眠状态", Toast.LENGTH_SHORT).show();
@@ -958,8 +978,8 @@ public final class MainActivity extends Activity {
             }
 
             TextView moreSpaceBtn = new TextView(this);
-            moreSpaceBtn.setText(activeClonedUid > 0 ? "管理空间" : "更多 ▾");
-            moreSpaceBtn.setTextColor(activeClonedUid > 0 ? 0xFF93C5FD : UiKit.TEXT_SECONDARY);
+            moreSpaceBtn.setText((isCompanionReady || activeClonedUid > 0) ? "管理空间" : "更多 ▾");
+            moreSpaceBtn.setTextColor((isCompanionReady || activeClonedUid > 0) ? 0xFF93C5FD : UiKit.TEXT_SECONDARY);
             moreSpaceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             moreSpaceBtn.setTypeface(Typeface.DEFAULT_BOLD);
             moreSpaceBtn.setPadding(dp(11), dp(7), dp(11), dp(7));
@@ -991,6 +1011,11 @@ public final class MainActivity extends Activity {
      * Sleek Multi-Space Placement Bottom Sheet for any installed 3rd-party app.
      */
     private void showMultiSpacePickerSheet(final TwinEngineClient.AppEntry app) {
+        if (snapshot != null && snapshot.oemCrossUserPkgBug
+                && TwinEngineClient.PKG_WHATSAPP.equals(app.packageName)) {
+            showWhatsappSafeDualOpenSheet(app);
+            return;
+        }
         final UiKit.SheetHandle sh = UiKit.createBottomSheet(this);
         LinearLayout body = sh.body;
 
@@ -1579,6 +1604,11 @@ public final class MainActivity extends Activity {
     }
 
     private void performCloneApp(final int userId, final String spaceKey, final TwinEngineClient.AppEntry app) {
+        if (snapshot != null && snapshot.oemCrossUserPkgBug
+                && TwinEngineClient.PKG_WHATSAPP.equals(app.packageName)) {
+            handleWhatsappSafeDualOpen(app);
+            return;
+        }
         Toast.makeText(this, "正在开启「" + app.label + "」分身...", Toast.LENGTH_SHORT).show();
         bgPool.submit(() -> {
             boolean helperReady = snapshot != null && snapshot.helperOnline;
@@ -1624,6 +1654,11 @@ public final class MainActivity extends Activity {
     }
 
     private void performQuadClone(final TwinEngineClient.AppEntry app) {
+        if (snapshot != null && snapshot.oemCrossUserPkgBug
+                && TwinEngineClient.PKG_WHATSAPP.equals(app.packageName)) {
+            handleWhatsappSafeDualOpen(app);
+            return;
+        }
         if (!snapshot.helperOnline) {
             performCloneApp(-1, "managed", app);
             return;
@@ -1677,7 +1712,117 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void handleWhatsappSafeDualOpen(final TwinEngineClient.AppEntry app) {
+        if (TwinEngineClient.isPackageInstalledInUser0(this, TwinEngineClient.PKG_WHATSAPP_COMPANION)) {
+            TwinEngineClient.setWhatsappCompanionDetached(this, false);
+            Toast.makeText(this, "已启用 WhatsApp 官方独立双开舱（零封号 · 免跨用户权限限制）", Toast.LENGTH_SHORT).show();
+            spaceFilter = "all";
+            switchTab(TAB_MY_CLONES);
+            refreshAll(false);
+            return;
+        }
+        showWhatsappSafeDualOpenSheet(app);
+    }
+
+    private void showWhatsappSafeDualOpenSheet(final TwinEngineClient.AppEntry app) {
+        final boolean companionInstalled = TwinEngineClient.isPackageInstalledInUser0(
+                this, TwinEngineClient.PKG_WHATSAPP_COMPANION);
+        final UiKit.SheetHandle sh = UiKit.createBottomSheet(this);
+        LinearLayout body = sh.body;
+
+        TextView title = new TextView(this);
+        title.setText("WhatsApp 官方零封号双开引擎");
+        title.setTextColor(UiKit.TEXT_PRIMARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        body.addView(title);
+
+        TextView desc = new TextView(this);
+        desc.setText("检测到当前系统固件在副用户空间（User 10/11/12）调用 PackageManager.getInstalledPackages(0) 存在跨用户权限拦截，直接镜像克隆会导致 WhatsApp 注册报错「无法连接，请稍后重试」，且修改 APK 签名会触发官方封号。\n\n双影空间为您提供两种在主空间（User 0）100% 稳定运行、官方原版签名的安全双开方案：");
+        desc.setTextColor(UiKit.TEXT_SECONDARY);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        desc.setLineSpacing(dp(2.5f), 1.05f);
+        desc.setPadding(0, dp(6), 0, dp(14));
+        body.addView(desc);
+
+        if (companionInstalled) {
+            addSheetActionRow(body,
+                    "🚀  立即打开 WhatsApp 官方独立双开舱",
+                    "本机已就绪官方并行版（支持普通个人手机号直接登录，独立图标与通知）",
+                    0xFF34D399,
+                    v -> {
+                        sh.dialog.dismiss();
+                        TwinEngineClient.setWhatsappCompanionDetached(MainActivity.this, false);
+                        TwinEngineClient.launchClonedApp(MainActivity.this, 0, TwinEngineClient.PKG_WHATSAPP_COMPANION, false);
+                        switchTab(TAB_MY_CLONES);
+                        refreshAll(false);
+                    });
+        } else {
+            addSheetActionRow(body,
+                    "🚀  安装/启用 WhatsApp 官方独立双开版（推荐）",
+                    "Meta 官方并行包（无需营业执照，普通个人手机号直接注册聊天，100% 零封号）",
+                    0xFF34D399,
+                    v -> {
+                        sh.dialog.dismiss();
+                        TwinEngineClient.setWhatsappCompanionDetached(MainActivity.this, false);
+                        openWhatsappCompanionStore();
+                    });
+        }
+
+        addSheetActionRow(body,
+                "👥  使用主 WhatsApp 内置「双号同登」",
+                "打开主 WhatsApp → 右上角 ⋮ → 设置 → 账号 → 添加账号（单应用双号同时在线）",
+                0xFF93C5FD,
+                v -> {
+                    sh.dialog.dismiss();
+                    TwinEngineClient.launchClonedApp(MainActivity.this, 0, TwinEngineClient.PKG_WHATSAPP, false);
+                    Toast.makeText(MainActivity.this, "进入 WhatsApp 后点击：右上角 ⋮ → 设置 → 账号 → 添加账号", Toast.LENGTH_LONG).show();
+                });
+
+        sh.dialog.show();
+    }
+
+    private void openWhatsappCompanionStore() {
+        try {
+            Intent market = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("market://details?id=" + TwinEngineClient.PKG_WHATSAPP_COMPANION));
+            market.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(market);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent web = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=" + TwinEngineClient.PKG_WHATSAPP_COMPANION));
+            web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(web);
+        } catch (Throwable t) {
+            Toast.makeText(this, "请前往应用商店搜索安装 WhatsApp Business", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void confirmRemoveClone(final TwinEngineClient.ClonedInstance ci) {
+        if (ci.isOfficialCompanion) {
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("管理 WhatsApp 官方双开舱")
+                    .setMessage("您可以将「WhatsApp 官方双开舱」仅从双影空间列表中隐藏（保留应用与聊天记录），或彻底卸载该双开应用（主 WhatsApp 账号 100% 不受影响）。")
+                    .setNeutralButton("仅移出列表", (d, w) -> {
+                        TwinEngineClient.setWhatsappCompanionDetached(MainActivity.this, true);
+                        Toast.makeText(MainActivity.this, "已从双影列表隐藏（在添加分身中可随时一键恢复）", Toast.LENGTH_SHORT).show();
+                        refreshAll(false);
+                    })
+                    .setPositiveButton("卸载双开应用", (d, w) -> {
+                        try {
+                            Intent del = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + ci.packageName));
+                            startActivity(del);
+                        } catch (Throwable t) {
+                            Toast.makeText(MainActivity.this, "无法拉起系统卸载界面: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("卸载分身确认")
                 .setMessage("确定要卸载「" + ci.label + " · " + ci.spaceTag + "」吗？\n\n仅清理该分身内的账号数据，手机原有的主应用及聊天记录 100% 不受任何影响。")

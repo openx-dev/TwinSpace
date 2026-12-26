@@ -34,7 +34,7 @@ import java.util.regex.Pattern;
  */
 public final class TwinSpaceHelper {
     public static final int PORT = 29528;
-    public static final String VERSION = "1.2.0-standalone-android16";
+    public static final String VERSION = "1.2.1-standalone-android16";
 
     private static final Pattern USER_LINE_PATTERN = Pattern.compile(
             "id=(\\d+),\\s*name=([^,]*),\\s*type=([^,]*),\\s*flags=([^\\s\\(]+)(.*)"
@@ -55,6 +55,10 @@ public final class TwinSpaceHelper {
                 "com.android.calculator2",
                 "com.android.documentsui",
                 "com.android.vending",
+                "com.google.android.gms",
+                "com.google.android.gsf",
+                "com.google.android.gsf.login",
+                "com.gms.android.ncm.overlay.common",
                 "im.openx.twinspace"
         };
         Collections.addAll(BLOCKED_ROM_PACKAGES, blocked);
@@ -220,10 +224,10 @@ public final class TwinSpaceHelper {
         if ("/stop_app".equals(path) && "POST".equals(method)) {
             int userId = body.optInt("userId", -1);
             String pkg = sanitizePkg(body.optString("packageName", ""));
-            if (userId <= 0 || pkg.isEmpty()) throw new IllegalArgumentException("Invalid userId or packageName");
+            if (userId < 0 || pkg.isEmpty()) throw new IllegalArgumentException("Invalid userId or packageName");
             ShellResult r = execShell("am force-stop --user " + userId + " " + pkg);
             JSONObject o = new JSONObject();
-            o.put("ok", r.code == 0);
+            o.put("ok", r.code == 0 && !r.out.contains("Error:"));
             o.put("userId", userId);
             o.put("packageName", pkg);
             o.put("output", r.out);
@@ -236,14 +240,18 @@ public final class TwinSpaceHelper {
             ShellResult r = running
                     ? execShell("am start-user -w " + userId)
                     : execShell("am stop-user -f " + userId);
-            if (running) {
+            boolean ok = r.code == 0 && !r.out.contains("Error:") && !r.out.contains("SecurityException");
+            if (running && ok) {
                 purgeSystemLauncherAppsFromUser(userId);
             }
             JSONObject o = new JSONObject();
-            o.put("ok", r.code == 0);
+            o.put("ok", ok);
             o.put("userId", userId);
             o.put("running", running);
             o.put("output", r.out);
+            if (!ok) {
+                o.put("error", r.out.trim());
+            }
             return o;
         }
         if ("/purge_system_clones".equals(path)) {
@@ -436,10 +444,17 @@ public final class TwinSpaceHelper {
             arr.put(item);
         }
 
+        JSONObject user0PidsJson = new JSONObject();
+        Map<String, Integer> u0Pids = runningPidsByUser.getOrDefault(0, Collections.emptyMap());
+        if (u0Pids.containsKey("com.whatsapp.w4b")) {
+            user0PidsJson.put("com.whatsapp.w4b", u0Pids.get("com.whatsapp.w4b"));
+        }
+
         JSONObject root = new JSONObject();
         root.put("ok", true);
         root.put("helperVersion", VERSION);
         root.put("user0ThirdPartyCount", sCachedUser0ThirdPartyPkgs.size());
+        root.put("user0CompanionPids", user0PidsJson);
         root.put("spaces", arr);
         return root;
     }
@@ -560,7 +575,9 @@ public final class TwinSpaceHelper {
     }
 
     private static JSONObject launchAppInUser(int userId, String pkg, boolean dualLaunch) throws Exception {
-        execShell("am start-user -w " + userId);
+        if (userId > 0) {
+            execShell("am start-user -w " + userId);
+        }
         String comp = resolveLauncherComponent(userId, pkg);
         if (comp.isEmpty()) {
             comp = resolveLauncherComponent(0, pkg);
@@ -572,7 +589,14 @@ public final class TwinSpaceHelper {
             return err;
         }
         if (dualLaunch) {
-            execShell("am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n " + comp);
+            String primaryComp = comp;
+            if (userId == 0 && "com.whatsapp.w4b".equals(pkg)) {
+                String waPrimary = resolveLauncherComponent(0, "com.whatsapp");
+                if (!waPrimary.isEmpty()) {
+                    primaryComp = waPrimary;
+                }
+            }
+            execShell("am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n " + primaryComp);
             Thread.sleep(280);
         }
         String flags = dualLaunch ? "0x10001000" : "0x10200000";

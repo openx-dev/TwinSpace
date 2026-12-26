@@ -32,7 +32,7 @@ public final class ProxyLaunchActivity extends Activity {
         final String spaceKey = intent != null ? intent.getStringExtra(EXTRA_SPACE_KEY) : "clone";
         final String label = intent != null ? intent.getStringExtra(EXTRA_LABEL) : pkg;
 
-        if (pkg == null || pkg.isEmpty() || userId <= 0) {
+        if (pkg == null || pkg.isEmpty() || userId < 0) {
             finish();
             return;
         }

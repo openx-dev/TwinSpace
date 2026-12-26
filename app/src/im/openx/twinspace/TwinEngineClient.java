@@ -4,6 +4,7 @@ import android.app.ActivityOptions;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
@@ -55,6 +56,11 @@ public final class TwinEngineClient {
     public static final String STANDALONE_AI_RELAY_BASE = "http://127.0.0.1:18793";
     public static final String AI_GATEWAY_BASE = "http://127.0.0.1:18800";
 
+    public static final String PKG_WHATSAPP = "com.whatsapp";
+    public static final String PKG_WHATSAPP_COMPANION = "com.whatsapp.w4b";
+    private static final String PREFS_COMPANION = "twinspace_companion";
+    private static final String KEY_WA_COMPANION_DETACHED = "wa_companion_detached";
+
     public static final class SpaceStatus {
         public String spaceKey;   // "clone" | "managed" | "private"
         public String title;
@@ -82,10 +88,12 @@ public final class TwinEngineClient {
         public int clonePid = 0;
         public int managedPid = 0;
         public int privatePid = 0;
+        public boolean companionTwinActive = false;
     }
 
     public static final class ClonedInstance {
         public String packageName;
+        public String primaryPackageName = "";
         public String label;
         public Drawable baseIcon;
         public String spaceKey;
@@ -96,6 +104,7 @@ public final class TwinEngineClient {
         public int userId;
         public int runningPid;
         public boolean spaceRunning;
+        public boolean isOfficialCompanion;
     }
 
     public static final class EngineSnapshot {
@@ -103,6 +112,8 @@ public final class TwinEngineClient {
         public boolean standaloneProfileReady;
         public boolean runningInsideManagedProfile;
         public boolean hasUnreadyProfile;
+        public boolean oemCrossUserPkgBug;
+        public boolean whatsappCompanionInstalled;
         public String helperVersion = "";
         public SpaceStatus cloneSpace;
         public SpaceStatus managedSpace;
@@ -126,6 +137,10 @@ public final class TwinEngineClient {
                 "com.android.calculator2",
                 "com.android.documentsui",
                 "com.android.vending",
+                "com.google.android.gms",
+                "com.google.android.gsf",
+                "com.google.android.gsf.login",
+                "com.gms.android.ncm.overlay.common",
                 "im.openx.twinspace"
         };
         for (String b : blocked) {
@@ -139,6 +154,49 @@ public final class TwinEngineClient {
         if (pkg.startsWith("com.stepos.")) return true;
         if (ai != null && (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) return true;
         return false;
+    }
+
+    /**
+     * Detects customized Android 16 ROMs whose system_server AppOps/CTA hook queries User 0's
+     * PackageManager without clearing Binder calling identity during getInstalledPackages(0) in
+     * secondary profiles (throwing SecurityException: INTERACT_ACROSS_USERS and breaking WhatsApp /v2/exist).
+     */
+    public static boolean hasOemSecondaryUserPackageListBug(Context ctx) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            pm.getPermissionInfo("com.android.permission.GET_INSTALLED_APPS", 0);
+            try {
+                pm.getPackageInfo("com.stepos.safe", 0);
+                return true;
+            } catch (Throwable ignored) {
+            }
+            try {
+                pm.getPackageInfo("com.stepos.filemanager", 0);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    public static boolean isPackageInstalledInUser0(Context ctx, String pkg) {
+        try {
+            ctx.getPackageManager().getApplicationInfo(pkg, 0);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean isWhatsappCompanionDetached(Context ctx) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS_COMPANION, Context.MODE_PRIVATE);
+        return sp.getBoolean(KEY_WA_COMPANION_DETACHED, false);
+    }
+
+    public static void setWhatsappCompanionDetached(Context ctx, boolean detached) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS_COMPANION, Context.MODE_PRIVATE);
+        sp.edit().putBoolean(KEY_WA_COMPANION_DETACHED, detached).apply();
     }
 
     public static EngineSnapshot loadSnapshot(Context ctx, boolean unusedIncludeSystemApps) {
@@ -157,11 +215,22 @@ public final class TwinEngineClient {
         }
 
         // 3. Probe TwinSpaceHelper (:29528) for 4-open (CLONE + MANAGED + PRIVATE)
+        Map<String, Integer> user0CompanionPids = new HashMap<>();
         try {
             JSONObject res = httpJson("GET", HELPER_BASE + "/spaces", null, 5000);
             if (res != null && res.optBoolean("ok", false)) {
                 snap.helperOnline = true;
-                snap.helperVersion = res.optString("helperVersion", "1.2.0");
+                snap.helperVersion = res.optString("helperVersion", "1.2.1");
+                JSONObject compPids = res.optJSONObject("user0CompanionPids");
+                if (compPids != null) {
+                    JSONArray cNames = compPids.names();
+                    if (cNames != null) {
+                        for (int k = 0; k < cNames.length(); k++) {
+                            String ck = cNames.getString(k);
+                            user0CompanionPids.put(ck, compPids.optInt(ck, 0));
+                        }
+                    }
+                }
                 JSONArray arr = res.optJSONArray("spaces");
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
@@ -276,6 +345,63 @@ public final class TwinEngineClient {
         addRemainingSpacePackages(ctx, pm, snap.cloneSpace, seen, snap.clonedInstances);
         addRemainingSpacePackages(ctx, pm, snap.managedSpace, seen, snap.clonedInstances);
         addRemainingSpacePackages(ctx, pm, snap.privateSpace, seen, snap.clonedInstances);
+
+        // 5. StepOS / OEM Cross-User Compatibility Engine for WhatsApp Dual-Open:
+        //    When secondary profiles trigger OEM getInstalledPackages(0) INTERACT_ACROSS_USERS crashes
+        //    in WhatsApp registration, seamlessly integrate User 0 official parallel WhatsApp (com.whatsapp.w4b)
+        //    as a first-class zero-ban-risk dual-open instance inside TwinSpace!
+        snap.oemCrossUserPkgBug = hasOemSecondaryUserPackageListBug(ctx);
+        snap.whatsappCompanionInstalled = isPackageInstalledInUser0(ctx, PKG_WHATSAPP_COMPANION);
+        if (snap.whatsappCompanionInstalled && isPackageInstalledInUser0(ctx, PKG_WHATSAPP)
+                && !isWhatsappCompanionDetached(ctx)) {
+            if (snap.oemCrossUserPkgBug && snap.helperOnline) {
+                // Auto-retire any broken secondary-profile com.whatsapp stub so the user never hits "无法连接"
+                if (snap.cloneSpace.exists && snap.cloneSpace.packages.remove(PKG_WHATSAPP)) {
+                    try { removeClone(snap.cloneSpace.userId, PKG_WHATSAPP); } catch (Throwable ignored) {}
+                }
+                if (snap.managedSpace.exists && snap.managedSpace.packages.remove(PKG_WHATSAPP)) {
+                    try { removeClone(snap.managedSpace.userId, PKG_WHATSAPP); } catch (Throwable ignored) {}
+                }
+                for (int i = snap.clonedInstances.size() - 1; i >= 0; i--) {
+                    ClonedInstance existing = snap.clonedInstances.get(i);
+                    if (PKG_WHATSAPP.equals(existing.packageName) && existing.userId > 0) {
+                        snap.clonedInstances.remove(i);
+                    }
+                }
+            }
+            AppEntry waPrimary = seen.get(PKG_WHATSAPP);
+            AppEntry waCompEntry = seen.remove(PKG_WHATSAPP_COMPANION);
+            if (waPrimary != null) {
+                waPrimary.companionTwinActive = true;
+                if (snap.oemCrossUserPkgBug) {
+                    waPrimary.cloneUserId = -1;
+                    waPrimary.managedUserId = -1;
+                }
+            }
+            Drawable compIcon = waPrimary != null && waPrimary.icon != null
+                    ? waPrimary.icon
+                    : (waCompEntry != null ? waCompEntry.icon : null);
+            if (compIcon == null) {
+                try {
+                    compIcon = pm.getApplicationIcon(PKG_WHATSAPP_COMPANION);
+                } catch (Throwable ignored) {}
+            }
+            ClonedInstance compCi = new ClonedInstance();
+            compCi.packageName = PKG_WHATSAPP_COMPANION;
+            compCi.primaryPackageName = PKG_WHATSAPP;
+            compCi.label = "WhatsApp";
+            compCi.baseIcon = compIcon;
+            compCi.spaceKey = "clone";
+            compCi.spaceTag = "官方独立双开舱";
+            compCi.shortTag = "官方双开";
+            compCi.badgeSymbol = "2";
+            compCi.badgeColor = 0xFF10B981;
+            compCi.userId = 0;
+            compCi.runningPid = user0CompanionPids.getOrDefault(PKG_WHATSAPP_COMPANION, 0);
+            compCi.spaceRunning = true;
+            compCi.isOfficialCompanion = true;
+            snap.clonedInstances.add(compCi);
+        }
 
         snap.installableApps.addAll(seen.values());
         Collections.sort(snap.installableApps, new Comparator<AppEntry>() {
@@ -524,6 +650,27 @@ public final class TwinEngineClient {
      * auto-waking quiet/sleeping profiles and seamlessly falling back to TwinSpaceHelper (/launch_app) when needed.
      */
     public static boolean launchClonedApp(Context ctx, int userId, String packageName, boolean dualLaunch) {
+        if (userId == 0) {
+            try {
+                PackageManager pm = ctx.getPackageManager();
+                if (dualLaunch && PKG_WHATSAPP_COMPANION.equals(packageName)) {
+                    Intent pIntent = pm.getLaunchIntentForPackage(PKG_WHATSAPP);
+                    if (pIntent != null) {
+                        pIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                        ctx.startActivity(pIntent);
+                        Thread.sleep(260L);
+                    }
+                }
+                Intent intent = pm.getLaunchIntentForPackage(packageName);
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                    ctx.startActivity(intent);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
         UserHandle uh = userHandleForId(userId);
         // 1. Auto-wake profile if currently in Quiet Mode (Work / Private space hibernation)
         try {
