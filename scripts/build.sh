@@ -54,7 +54,7 @@ echo "==> Build-Tools : ${BT}"
 echo "==> Platform    : ${PLATFORM}"
 
 rm -rf "${BUILD_DIR}"
-mkdir -p "${BUILD_DIR}/app_classes" "${BUILD_DIR}/app_dex" "${BUILD_DIR}/helper_classes" "${BUILD_DIR}/helper_dex" "${BUILD_DIR}/gen" "${DIST_DIR}"
+mkdir -p "${BUILD_DIR}/app_classes" "${BUILD_DIR}/app_dex" "${BUILD_DIR}/helper_classes" "${BUILD_DIR}/helper_dex" "${BUILD_DIR}/gen" "${BUILD_DIR}/apk_assets" "${DIST_DIR}"
 
 if [[ ! -f "${APP_DIR}/res/mipmap-xxxhdpi/ic_launcher_foreground.png" ]]; then
   echo "==> [0/6] Generating Adaptive Icon & Brand Logo assets..."
@@ -76,8 +76,9 @@ javac --release 17 \
 rm -f "${DIST_DIR}/twinspace_helper.dex.jar"
 (cd "${BUILD_DIR}/helper_dex" && zip -q -0 "${DIST_DIR}/twinspace_helper.dex.jar" classes.dex)
 cp "${BUILD_DIR}/helper_dex/classes.dex" "${DIST_DIR}/twinspace_helper.dex"
+cp "${DIST_DIR}/twinspace_helper.dex.jar" "${BUILD_DIR}/apk_assets/twinspace_helper.dex.jar"
 
-echo "==> [2/6] Compiling Adaptive Icon & Drawable Resources via aapt2..."
+echo "==> [2/6] Compiling Adaptive Icon, Assets & Drawable Resources via aapt2..."
 "${BT}/aapt2" compile \
   --dir "${APP_DIR}/res" \
   -o "${BUILD_DIR}/compiled_res.zip"
@@ -86,6 +87,7 @@ echo "==> [2/6] Compiling Adaptive Icon & Drawable Resources via aapt2..."
   -I "${PLATFORM}" \
   --manifest "${APP_DIR}/AndroidManifest.xml" \
   -R "${BUILD_DIR}/compiled_res.zip" \
+  -A "${BUILD_DIR}/apk_assets" \
   --java "${BUILD_DIR}/gen" \
   -o "${BUILD_DIR}/unaligned.apk"
 

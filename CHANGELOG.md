@@ -1,5 +1,16 @@
 # 更新日志 (CHANGELOG)
 
+## [3.2.0] - 2026-12-26
+
+### 免电脑自举双引擎架构升级 & 小红书 / WhatsApp 等多 Split 应用双开修复
+- **内置 `TwinSpaceHelper` 免电脑零弹窗自举（`OnDeviceHelperBootstrapper` + `BootReceiver`）**：将 `twinspace_helper.dex.jar` 内嵌至 APK 资源，支持开机（`BOOT_COMPLETED`）、应用升级（`MY_PACKAGE_REPLACED`）及冷启动时在端侧自动拉起/热升级本地 `:29528` 多空间守护进程（严格禁止发送 `CMD_AUTH(3)`，100% 零“允许 USB 调试”弹窗，彻底脱离电脑）。
+- **修复多 Split 大型应用（小红书 `com.xingin.xhs`、WhatsApp `com.whatsapp` 等）双开与唤醒问题**：
+  - `TwinSpaceHelper` 升级为 `pm install-existing --wait` 原子同步克隆并自动执行 `enable` / `unhide` 校验，确保包含 `split_config.arm64_v8a`、`split_config.xxhdpi`、`split_i18n_*` 的多拆包应用在 200ms 内完整就绪；
+  - `TwinEngineClient.launchClonedApp` 新增休眠空间（Quiet Mode）自动唤醒、Android 14–16 前台 `ActivityOptions` 启动授权与 `LauncherApps` + `TwinSpaceHelper` 双通道保底拉起；
+  - `StandaloneProfileEngine` 初始化工作资料时默认放开跨空间通讯录检索（`setCrossProfileContactsSearchDisabled(false)` / `setCrossProfileCallerIdDisabled(false)`），让 WhatsApp 等通讯应用在独立空间内也能正常匹配联系人。
+- **自动清理历史异常残留的 `FLAG_DISABLED` 工作资料死锁空间**：自动检测因早期版本或系统中断遗留的 `DISABLED` 空工作资料并无感清理重建，同时新增 `dumpsys package` 兜底枚举，解决 Android 16 受管空间 `SecurityException` 导致已双开应用不可见的问题。
+- **`/spaces` 状态轮询性能提升 15 倍（`2000ms+` → `~140ms`）**：移除热路径冗余子进程扫描并引入包列表缓存，彻底消除高负载下 `SocketTimeoutException` 误判引擎离线的问题。
+
 ## [3.1.1] - 2026-12-19
 
 ### 修复桌面自动反复出现多余「双影空间」分身图标问题

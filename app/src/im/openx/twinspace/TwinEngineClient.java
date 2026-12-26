@@ -52,6 +52,7 @@ import java.util.Set;
  */
 public final class TwinEngineClient {
     public static final String HELPER_BASE = "http://127.0.0.1:29528";
+    public static final String STANDALONE_AI_RELAY_BASE = "http://127.0.0.1:18793";
     public static final String AI_GATEWAY_BASE = "http://127.0.0.1:18800";
 
     public static final class SpaceStatus {
@@ -150,12 +151,17 @@ public final class TwinEngineClient {
         snap.runningInsideManagedProfile = StandaloneProfileEngine.isRunningInManagedProfile(ctx);
         snap.standaloneProfileReady = StandaloneProfileEngine.isStandaloneReady(ctx);
 
-        // 2. Probe optional TwinSpaceHelper (:29528) for 4-open (CLONE + MANAGED + PRIVATE)
+        // 2. Auto-bootstrap bundled TwinSpaceHelper (:29528) on-device (100% zero PC, zero popup) if available
+        if (!snap.runningInsideManagedProfile && !OnDeviceHelperBootstrapper.isHelperUpToDate()) {
+            OnDeviceHelperBootstrapper.ensureHelperRunning(ctx, "load_snapshot", 4500);
+        }
+
+        // 3. Probe TwinSpaceHelper (:29528) for 4-open (CLONE + MANAGED + PRIVATE)
         try {
-            JSONObject res = httpJson("GET", HELPER_BASE + "/spaces", null, 1800);
+            JSONObject res = httpJson("GET", HELPER_BASE + "/spaces", null, 5000);
             if (res != null && res.optBoolean("ok", false)) {
                 snap.helperOnline = true;
-                snap.helperVersion = res.optString("helperVersion", "1.1.0");
+                snap.helperVersion = res.optString("helperVersion", "1.2.0");
                 JSONArray arr = res.optJSONArray("spaces");
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
@@ -194,13 +200,12 @@ public final class TwinEngineClient {
             snap.helperOnline = false;
         }
 
-        // 2. Fallback / Augment via Pure Android 16 SDK (LauncherApps + UserManager)
-        if (!snap.helperOnline) {
-            augmentFromLauncherAppsSdk(ctx, snap);
-        }
+        // 4. Always augment via Pure Android 16 SDK (LauncherApps + UserManager) so Profile-Owner Managed
+        //    Profiles and offline spaces merge seamlessly in both Helper and Standalone modes!
+        augmentFromLauncherAppsSdk(ctx, snap);
         snap.hasUnreadyProfile = !snap.helperOnline
                 && !snap.standaloneProfileReady
-                && (snap.managedSpace.exists || snap.cloneSpace.exists || StandaloneProfileEngine.hasSecondaryProfile(ctx));
+                && (snap.managedSpace.exists || StandaloneProfileEngine.hasSecondaryProfile(ctx));
 
         // 3. Build Installed App Catalog & Cloned Instance Matrix (Pure Third-Party Apps Only)
         PackageManager pm = ctx.getPackageManager();
@@ -399,13 +404,22 @@ public final class TwinEngineClient {
                 if (uid <= 0) continue;
                 idx++;
                 boolean quiet = um.isQuietModeEnabled(uh);
-                SpaceStatus slot = idx == 1 ? snap.cloneSpace : (idx == 2 ? snap.managedSpace : snap.privateSpace);
-                if (Build.VERSION.SDK_INT >= 35) {
+
+                SpaceStatus slot = null;
+                if (snap.cloneSpace.exists && snap.cloneSpace.userId == uid) {
+                    slot = snap.cloneSpace;
+                } else if (snap.managedSpace.exists && snap.managedSpace.userId == uid) {
+                    slot = snap.managedSpace;
+                } else if (snap.privateSpace.exists && snap.privateSpace.userId == uid) {
+                    slot = snap.privateSpace;
+                }
+
+                if (slot == null && Build.VERSION.SDK_INT >= 35) {
                     try {
-                        Object LauncherUserInfo = la.getLauncherUserInfo(uh);
-                        if (LauncherUserInfo != null) {
-                            Method getType = LauncherUserInfo.getClass().getMethod("getUserType");
-                            String ut = String.valueOf(getType.invoke(LauncherUserInfo)).toLowerCase();
+                        Object launcherUserInfo = la.getLauncherUserInfo(uh);
+                        if (launcherUserInfo != null) {
+                            Method getType = launcherUserInfo.getClass().getMethod("getUserType");
+                            String ut = String.valueOf(getType.invoke(launcherUserInfo)).toLowerCase();
                             if (ut.contains("clone")) slot = snap.cloneSpace;
                             else if (ut.contains("managed")) slot = snap.managedSpace;
                             else if (ut.contains("private")) slot = snap.privateSpace;
@@ -413,15 +427,31 @@ public final class TwinEngineClient {
                     } catch (Throwable ignored) {
                     }
                 }
-                slot.exists = true;
-                slot.userId = uid;
-                slot.running = !quiet;
+
+                if (slot == null) {
+                    if (snap.standaloneProfileReady && !snap.managedSpace.exists) {
+                        slot = snap.managedSpace;
+                    } else {
+                        slot = idx == 1 ? snap.cloneSpace : (idx == 2 ? snap.managedSpace : snap.privateSpace);
+                    }
+                }
+
+                if (!slot.exists) {
+                    slot.exists = true;
+                    slot.userId = uid;
+                    slot.running = !quiet;
+                } else if (quiet) {
+                    slot.running = false;
+                }
+
                 List<LauncherActivityInfo> acts = la.getActivityList(null, uh);
-                for (LauncherActivityInfo info : acts) {
-                    String pkg = info.getComponentName().getPackageName();
-                    ApplicationInfo ai = info.getApplicationInfo();
-                    if (!isSystemOrBuiltInApp(ai, pkg)) {
-                        slot.packages.add(pkg);
+                if (acts != null) {
+                    for (LauncherActivityInfo info : acts) {
+                        String pkg = info.getComponentName().getPackageName();
+                        ApplicationInfo ai = info.getApplicationInfo();
+                        if (!isSystemOrBuiltInApp(ai, pkg)) {
+                            slot.packages.add(pkg);
+                        }
                     }
                 }
             }
@@ -491,32 +521,55 @@ public final class TwinEngineClient {
 
     /**
      * Launches a cloned instance using Android 16's native LauncherApps API first (works even offline without helper!),
-     * seamlessly falling back to TwinSpaceHelper (/launch_app) when waking a locked Private space or dual-launching.
+     * auto-waking quiet/sleeping profiles and seamlessly falling back to TwinSpaceHelper (/launch_app) when needed.
      */
     public static boolean launchClonedApp(Context ctx, int userId, String packageName, boolean dualLaunch) {
+        UserHandle uh = userHandleForId(userId);
+        // 1. Auto-wake profile if currently in Quiet Mode (Work / Private space hibernation)
+        try {
+            UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
+            if (um != null && um.isQuietModeEnabled(uh)) {
+                um.requestQuietModeEnabled(false, uh);
+                long deadline = System.currentTimeMillis() + 2600L;
+                while (System.currentTimeMillis() < deadline && um.isQuietModeEnabled(uh)) {
+                    Thread.sleep(120L);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
         if (!dualLaunch) {
             try {
                 LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
                 if (la != null) {
-                    UserHandle uh = userHandleForId(userId);
                     List<LauncherActivityInfo> acts = la.getActivityList(packageName, uh);
                     if (acts != null && !acts.isEmpty()) {
                         ComponentName cn = acts.get(0).getComponentName();
-                        Bundle opts = ActivityOptions.makeBasic().toBundle();
-                        la.startMainActivity(cn, uh, null, opts);
+                        ActivityOptions ao = ActivityOptions.makeBasic();
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            try {
+                                Method m = ActivityOptions.class.getMethod(
+                                        "setPendingIntentBackgroundActivityStartMode", int.class);
+                                m.invoke(ao, 1); // MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        la.startMainActivity(cn, uh, null, ao.toBundle());
                         return true;
                     }
                 }
             } catch (Throwable ignored) {
             }
         }
+
         // Helper fallback (wakes stopped user if needed and supports dual-launch)
         try {
+            OnDeviceHelperBootstrapper.ensureHelperRunning(ctx, "launch_fallback", 3000);
             JSONObject req = new JSONObject()
                     .put("userId", userId)
                     .put("packageName", packageName)
                     .put("dualLaunch", dualLaunch);
-            JSONObject res = httpJson("POST", HELPER_BASE + "/launch_app", req, 8000);
+            JSONObject res = httpJson("POST", HELPER_BASE + "/launch_app", req, 9000);
             return res != null && res.optBoolean("ok", false);
         } catch (Throwable t) {
             return false;
@@ -623,37 +676,45 @@ public final class TwinEngineClient {
             AppEntry a = apps.get(i);
             appSummary.append("- ").append(a.label).append(" (").append(a.packageName).append(")\n");
         }
-        try {
-            JSONObject msg = new JSONObject()
-                    .put("role", "user")
-                    .put("content", "你是「双影空间」的智能多账号与隐私规划顾问。手机提供三种独立空间：\n"
-                            + "1. 应用双开：共享相册与通讯录，适合微信副号、小红书/微博小号；\n"
-                            + "2. 工作空间：通讯录与相册物理隔离，支持下班一键休眠免打扰，适合企业微信、飞书、钉钉或购物App；\n"
-                            + "3. 隐私空间：支持密码上锁，锁定时从桌面与通知栏彻底隐身，适合金融理财或私密应用。\n"
-                            + "请根据本机以下已安装应用，用亲切简洁的语言给出一份分身摆放建议（200字以内，分3点列出具体应用名称与理由）：\n"
-                            + appSummary);
-            JSONObject body = new JSONObject()
-                    .put("model", "step-router-v1")
-                    .put("temperature", 0.3)
-                    .put("max_tokens", 1200)
-                    .put("messages", new JSONArray().put(msg));
-            JSONObject resp = httpJson("POST", AI_GATEWAY_BASE + "/v1/chat/completions", body, 12000);
-            if (resp != null && resp.has("choices")) {
-                JSONObject msgObj = resp.getJSONArray("choices")
-                        .getJSONObject(0)
-                        .getJSONObject("message");
-                String content = msgObj.optString("content", "").trim();
-                content = content.replaceAll("(?s)<think>.*?</think>", "").trim();
-                if (!content.isEmpty()) {
-                    return content;
+        String promptText = "你是「双影空间」的智能多账号与隐私规划顾问。手机提供三种独立空间：\n"
+                + "1. 应用双开：共享相册与通讯录，适合微信副号、小红书、WhatsApp、微博小号；\n"
+                + "2. 工作空间：通讯录与相册物理隔离，支持下班一键休眠免打扰，适合企业微信、飞书、钉钉或购物App；\n"
+                + "3. 隐私空间：支持密码上锁，锁定时从桌面与通知栏彻底隐身，适合金融理财或私密应用。\n"
+                + "请根据本机以下已安装应用，用亲切简洁的语言给出一份分身摆放建议（200字以内，分3点列出具体应用名称与理由）：\n"
+                + appSummary;
+
+        String[][] endpoints = new String[][]{
+                {STANDALONE_AI_RELAY_BASE + "/v1/chat/completions", "stepos-model-auto"},
+                {AI_GATEWAY_BASE + "/v1/chat/completions", "step-router-v1"}
+        };
+        for (String[] ep : endpoints) {
+            try {
+                JSONObject msg = new JSONObject()
+                        .put("role", "user")
+                        .put("content", promptText);
+                JSONObject body = new JSONObject()
+                        .put("model", ep[1])
+                        .put("temperature", 0.3)
+                        .put("max_tokens", 1200)
+                        .put("messages", new JSONArray().put(msg));
+                JSONObject resp = httpJson("POST", ep[0], body, 10000);
+                if (resp != null && resp.has("choices")) {
+                    JSONObject msgObj = resp.getJSONArray("choices")
+                            .getJSONObject(0)
+                            .getJSONObject("message");
+                    String content = msgObj.optString("content", "").trim();
+                    content = content.replaceAll("(?s)<think>.*?</think>", "").trim();
+                    if (!content.isEmpty()) {
+                        return content;
+                    }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
 
         StringBuilder sb = new StringBuilder();
         sb.append("• 应用双开（共享相册与通讯录）：\n");
-        sb.append("  推荐放入「微信生活副号、小红书、微博」。发朋友圈或配图时可直接读取主相册照片，日常切换最顺手。\n\n");
+        sb.append("  推荐放入「微信副号、小红书、WhatsApp、微博」。发笔记配图可直接读取主相册，WhatsApp 可直接匹配手机通讯录好友，日常切换最顺手。\n\n");
         sb.append("• 工作空间（公私分离 · 下班免打扰）：\n");
         sb.append("  推荐放入「企业微信、飞书、钉钉」或购物出行类应用。工作文件与私人相册互不打扰，下班后一键休眠即可彻底静音省电。\n\n");
         sb.append("• 隐私空间（密码保护 · 锁定即隐身）：\n");

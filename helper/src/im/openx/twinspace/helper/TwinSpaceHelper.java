@@ -3,16 +3,15 @@ package im.openx.twinspace.helper;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -25,17 +24,17 @@ import java.util.regex.Pattern;
 
 /**
  * Privileged uid=2000 (com.android.shell) local daemon running on 127.0.0.1:29528.
- * Unlocks Android 16's native multi-profile engines on Android 设备 without Root or APK patching:
+ * Unlocks Android 14-16's native multi-profile engines without Root or APK patching:
  *  - Engine 1: android.os.usertype.profile.CLONE   (Seamless Contacts + Gallery App Twin)
  *  - Engine 2: android.os.usertype.profile.MANAGED (Isolated Work Space + 1-Tap Freeze)
  *  - Engine 3: android.os.usertype.profile.PRIVATE (Hidden Private Vault + 1-Tap Lock)
  *
  * Launch command:
- *   CLASSPATH=/data/local/tmp/twinspace_helper.dex app_process / im.openx.twinspace.helper.TwinSpaceHelper
+ *   CLASSPATH=/data/local/tmp/twinspace_helper.jar app_process /system/bin im.openx.twinspace.helper.TwinSpaceHelper
  */
 public final class TwinSpaceHelper {
     public static final int PORT = 29528;
-    public static final String VERSION = "1.1.0-pure-android16";
+    public static final String VERSION = "1.2.0-standalone-android16";
 
     private static final Pattern USER_LINE_PATTERN = Pattern.compile(
             "id=(\\d+),\\s*name=([^,]*),\\s*type=([^,]*),\\s*flags=([^\\s\\(]+)(.*)"
@@ -58,25 +57,36 @@ public final class TwinSpaceHelper {
                 "com.android.vending",
                 "im.openx.twinspace"
         };
-        for (String b : blocked) {
-            BLOCKED_ROM_PACKAGES.add(b);
-        }
+        Collections.addAll(BLOCKED_ROM_PACKAGES, blocked);
     }
+
+    private static volatile Set<String> sCachedUser0SystemPkgs = Collections.emptySet();
+    private static volatile Set<String> sCachedUser0ThirdPartyPkgs = Collections.emptySet();
+    private static volatile long sLastUser0CacheMs = 0L;
 
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && "cli".equals(args[0])) {
             runCli(args);
             return;
         }
-        System.out.println("[TwinSpaceHelper] Starting on 127.0.0.1:" + PORT + " (uid=" + android.os.Process.myUid() + ")");
-        try {
-            execShell("device_config put app_cloning enable_app_cloning_building_blocks true");
-            execShell("device_config put app_cloning cloned_apps_enabled true");
-            JSONObject purged = purgeSystemLauncherAppsFromAllProfiles();
-            System.out.println("[TwinSpaceHelper] Startup system-clone purge: " + purged.toString());
-        } catch (Throwable ignored) {
-        }
+        System.out.println("[TwinSpaceHelper] Starting v" + VERSION + " on 127.0.0.1:" + PORT
+                + " (uid=" + android.os.Process.myUid() + ")");
+
         ExecutorService pool = Executors.newCachedThreadPool();
+        // Run non-blocking startup maintenance in background so HTTP port :29528 binds in <50ms!
+        pool.submit(() -> {
+            try {
+                execShell("device_config put app_cloning enable_app_cloning_building_blocks true");
+                execShell("device_config put app_cloning cloned_apps_enabled true");
+                healBrokenDisabledManagedProfiles();
+                refreshUser0PackageCache(true);
+                JSONObject purged = purgeSystemLauncherAppsFromAllProfiles();
+                System.out.println("[TwinSpaceHelper] Startup maintenance complete: " + purged.toString());
+            } catch (Throwable t) {
+                System.out.println("[TwinSpaceHelper] Startup maintenance warning: " + t.getMessage());
+            }
+        });
+
         try (ServerSocket server = new ServerSocket(PORT, 32, InetAddress.getByName("127.0.0.1"))) {
             server.setReuseAddress(true);
             while (true) {
@@ -91,6 +101,7 @@ public final class TwinSpaceHelper {
         if ("status".equals(sub)) {
             System.out.println(querySpacesJson().toString(2));
         } else if ("bootstrap".equals(sub)) {
+            healBrokenDisabledManagedProfiles();
             JSONObject r1 = ensureSpace("clone", "TwinSpaceClone");
             JSONObject r2 = ensureSpace("managed", "TwinSpaceWork");
             JSONObject r3 = ensureSpace("private", "TwinSpaceVault");
@@ -115,7 +126,7 @@ public final class TwinSpaceHelper {
 
     private static void handleClient(Socket sock) {
         try (Socket s = sock) {
-            s.setSoTimeout(15000);
+            s.setSoTimeout(20000);
             InputStream in = s.getInputStream();
             OutputStream out = s.getOutputStream();
 
@@ -250,6 +261,52 @@ public final class TwinSpaceHelper {
         return "TwinSpaceClone";
     }
 
+    private static synchronized void refreshUser0PackageCache(boolean force) throws Exception {
+        long now = System.currentTimeMillis();
+        if (!force && !sCachedUser0SystemPkgs.isEmpty() && (now - sLastUser0CacheMs < 60_000L)) {
+            return;
+        }
+        Set<String> sys = listPackagesWithFlag(0, "-s");
+        Set<String> third = listPackagesWithFlag(0, "-3");
+        if (!sys.isEmpty()) sCachedUser0SystemPkgs = sys;
+        if (!third.isEmpty()) sCachedUser0ThirdPartyPkgs = third;
+        sLastUser0CacheMs = now;
+    }
+
+    /**
+     * Automatically cleans up any half-provisioned FLAG_DISABLED Managed Profile that contains
+     * zero user-cloned third-party apps (e.g., left behind by an interrupted pre-v3.1 provisioning flow).
+     */
+    private static void healBrokenDisabledManagedProfiles() {
+        try {
+            ShellResult userListRes = execShell("cmd user list -v");
+            List<SpaceRecord> spaces = parseUserList(userListRes.out);
+            Map<Integer, Set<String>> fallbackByUser = null;
+            for (SpaceRecord sp : spaces) {
+                if (sp.userId <= 0 || !sp.disabled || !"managed".equals(classifySpaceKey(sp.type))) {
+                    continue;
+                }
+                if (fallbackByUser == null) {
+                    fallbackByUser = parseThirdPartyPackagesByUserFromDumpsys();
+                }
+                Set<String> pkgs = fallbackByUser.getOrDefault(sp.userId, Collections.emptySet());
+                boolean hasRealClones = false;
+                for (String p : pkgs) {
+                    if (!"im.openx.twinspace".equals(p) && !BLOCKED_ROM_PACKAGES.contains(p) && !p.startsWith("com.stepos.")) {
+                        hasRealClones = true;
+                        break;
+                    }
+                }
+                if (!hasRealClones) {
+                    System.out.println("[TwinSpaceHelper] Removing empty stuck FLAG_DISABLED managed profile user " + sp.userId);
+                    execShell("pm remove-user " + sp.userId);
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("[TwinSpaceHelper] healBrokenDisabledManagedProfiles warning: " + t.getMessage());
+        }
+    }
+
     private static boolean isSystemOrBuiltInPackage(String pkg, Set<String> systemPackages) {
         if (pkg == null || pkg.isEmpty()) return true;
         if (systemPackages != null && systemPackages.contains(pkg)) return true;
@@ -261,16 +318,19 @@ public final class TwinSpaceHelper {
     private static JSONArray purgeSystemLauncherAppsFromUser(int userId) throws Exception {
         JSONArray removed = new JSONArray();
         if (userId <= 0) return removed;
-        Set<String> sysInUser = listPackagesWithFlag(userId, "-s");
+        refreshUser0PackageCache(false);
         ShellResult launchRes = execShell("cmd package query-activities --brief --user " + userId
                 + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER");
+        if (launchRes.out.contains("SecurityException")) {
+            return removed;
+        }
         Set<String> candidatePkgs = new HashSet<>();
         for (String line : launchRes.out.split("\n")) {
             String t = line.trim();
             int slash = t.indexOf('/');
             if (slash > 0 && !t.startsWith("priority=") && !t.contains(" ")) {
                 String p = t.substring(0, slash).trim();
-                if (isSystemOrBuiltInPackage(p, sysInUser)) {
+                if (isSystemOrBuiltInPackage(p, sCachedUser0SystemPkgs)) {
                     candidatePkgs.add(p);
                 }
             }
@@ -289,7 +349,7 @@ public final class TwinSpaceHelper {
         List<SpaceRecord> spaces = parseUserList(userListRes.out);
         JSONArray totalRemoved = new JSONArray();
         for (SpaceRecord sp : spaces) {
-            if (sp.userId <= 0) continue;
+            if (sp.userId <= 0 || sp.disabled) continue;
             JSONArray r = purgeSystemLauncherAppsFromUser(sp.userId);
             for (int i = 0; i < r.length(); i++) {
                 totalRemoved.put(r.getString(i));
@@ -303,31 +363,58 @@ public final class TwinSpaceHelper {
     }
 
     private static JSONObject querySpacesJson() throws Exception {
+        refreshUser0PackageCache(false);
         ShellResult userListRes = execShell("cmd user list -v");
         List<SpaceRecord> spaces = parseUserList(userListRes.out);
 
-        Set<String> user0ThirdParty = listPackagesForUser(0, true);
-        Set<String> user0System = listPackagesWithFlag(0, "-s");
+        // If a broken empty DISABLED managed profile is found, heal it transparently
+        boolean healedAny = false;
+        for (SpaceRecord sp : spaces) {
+            if (sp.userId > 0 && sp.disabled && "managed".equals(classifySpaceKey(sp.type))) {
+                healBrokenDisabledManagedProfiles();
+                healedAny = true;
+                break;
+            }
+        }
+        if (healedAny) {
+            userListRes = execShell("cmd user list -v");
+            spaces = parseUserList(userListRes.out);
+        }
+
         Map<Integer, Map<String, Integer>> runningPidsByUser = queryRunningPidsByUser();
+        Map<Integer, Set<String>> dumpsysFallback = null;
 
         JSONArray arr = new JSONArray();
         for (SpaceRecord sp : spaces) {
-            if (sp.userId == 0) continue;
-            // Proactively purge any system launcher icons that Android might have auto-restored
-            purgeSystemLauncherAppsFromUser(sp.userId);
+            if (sp.userId == 0 || sp.disabled) continue;
 
             JSONObject item = new JSONObject();
             item.put("userId", sp.userId);
             item.put("name", sp.name);
             item.put("rawType", sp.type);
             item.put("spaceKey", classifySpaceKey(sp.type));
-            item.put("running", sp.running);
+            item.put("running", sp.running && !sp.quietMode);
             item.put("visible", sp.visible);
 
-            Set<String> thirdPartyInSpace = listPackagesForUser(sp.userId, true);
+            ShellResult pmRes = execShell("pm list packages -3 --user " + sp.userId);
+            Set<String> thirdPartyInSpace = new HashSet<>();
+            if (pmRes.code == 0 && !pmRes.out.contains("SecurityException")) {
+                for (String line : pmRes.out.split("\n")) {
+                    String t = line.trim();
+                    if (t.startsWith("package:")) {
+                        thirdPartyInSpace.add(t.substring("package:".length()).trim());
+                    }
+                }
+            } else {
+                if (dumpsysFallback == null) {
+                    dumpsysFallback = parseThirdPartyPackagesByUserFromDumpsys();
+                }
+                thirdPartyInSpace.addAll(dumpsysFallback.getOrDefault(sp.userId, Collections.emptySet()));
+            }
+
             Set<String> clonedSet = new HashSet<>();
             for (String p : thirdPartyInSpace) {
-                if (!isSystemOrBuiltInPackage(p, user0System)) {
+                if (!isSystemOrBuiltInPackage(p, sCachedUser0SystemPkgs)) {
                     clonedSet.add(p);
                 }
             }
@@ -335,31 +422,34 @@ public final class TwinSpaceHelper {
             Map<String, Integer> pids = runningPidsByUser.getOrDefault(sp.userId, new HashMap<>());
             JSONArray pkgArray = new JSONArray();
             JSONObject pidMapJson = new JSONObject();
+            int activeCloneProcs = 0;
             for (String p : clonedSet) {
                 pkgArray.put(p);
                 if (pids.containsKey(p)) {
                     pidMapJson.put(p, pids.get(p));
+                    activeCloneProcs++;
                 }
             }
             item.put("packages", pkgArray);
             item.put("runningPids", pidMapJson);
-            item.put("activeProcessCount", pids.size());
+            item.put("activeProcessCount", activeCloneProcs);
             arr.put(item);
         }
 
         JSONObject root = new JSONObject();
         root.put("ok", true);
         root.put("helperVersion", VERSION);
-        root.put("user0ThirdPartyCount", user0ThirdParty.size());
+        root.put("user0ThirdPartyCount", sCachedUser0ThirdPartyPkgs.size());
         root.put("spaces", arr);
         return root;
     }
 
     private static JSONObject ensureSpace(String spaceType, String name) throws Exception {
         String targetKey = spaceType.toLowerCase();
+        healBrokenDisabledManagedProfiles();
         ShellResult userListRes = execShell("cmd user list -v");
         for (SpaceRecord sp : parseUserList(userListRes.out)) {
-            if (sp.userId != 0 && classifySpaceKey(sp.type).equals(targetKey)) {
+            if (sp.userId != 0 && !sp.disabled && classifySpaceKey(sp.type).equals(targetKey)) {
                 if (!sp.running) {
                     execShell("am start-user -w " + sp.userId);
                 }
@@ -409,8 +499,8 @@ public final class TwinSpaceHelper {
     }
 
     private static JSONObject cloneAppIntoUser(int userId, String pkg) throws Exception {
-        Set<String> user0System = listPackagesWithFlag(0, "-s");
-        if (isSystemOrBuiltInPackage(pkg, user0System)) {
+        refreshUser0PackageCache(false);
+        if (isSystemOrBuiltInPackage(pkg, sCachedUser0SystemPkgs)) {
             JSONObject blocked = new JSONObject();
             blocked.put("ok", false);
             blocked.put("userId", userId);
@@ -420,15 +510,38 @@ public final class TwinSpaceHelper {
         }
         long t0 = System.currentTimeMillis();
         execShell("am start-user -w " + userId);
-        ShellResult r = execShell("pm install-existing --user " + userId + " " + pkg);
+
+        // Install base.apk + all split_*.apk zero-copy via pm install-existing (--wait ensures PackageManager broadcasts settle!)
+        ShellResult r = execShell("pm install-existing --wait --user " + userId + " " + pkg);
+        if (r.code != 0 && (r.out.contains("Unknown option") || r.out.contains("illegal option"))) {
+            r = execShell("pm install-existing --user " + userId + " " + pkg);
+        }
+
+        boolean ok = r.code == 0 && (r.out.contains("installed for user")
+                || r.out.contains("Received intent for package install"));
+        if (!ok && !r.out.contains("SecurityException")) {
+            // Double-check if package is already installed in target user
+            ShellResult checkPath = execShell("pm path --user " + userId + " " + pkg);
+            if (checkPath.code == 0 && checkPath.out.contains("package:")) {
+                ok = true;
+            }
+        }
+        if (ok) {
+            // Ensure app is enabled and unhidden inside the target user
+            execShell("pm enable --user " + userId + " " + pkg);
+            execShell("cmd package unhide --user " + userId + " " + pkg);
+        }
+
         long elapsed = System.currentTimeMillis() - t0;
-        boolean ok = r.code == 0 && r.out.contains("installed for user");
         JSONObject o = new JSONObject();
         o.put("ok", ok);
         o.put("userId", userId);
         o.put("packageName", pkg);
         o.put("elapsedMs", elapsed);
         o.put("output", r.out.trim());
+        if (!ok) {
+            o.put("error", r.out.trim());
+        }
         return o;
     }
 
@@ -440,6 +553,9 @@ public final class TwinSpaceHelper {
         o.put("userId", userId);
         o.put("packageName", pkg);
         o.put("output", r.out.trim());
+        if (!ok) {
+            o.put("error", r.out.trim());
+        }
         return o;
     }
 
@@ -456,37 +572,39 @@ public final class TwinSpaceHelper {
             return err;
         }
         if (dualLaunch) {
-            execShell("am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp);
+            execShell("am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n " + comp);
             Thread.sleep(280);
         }
+        String flags = dualLaunch ? "0x10001000" : "0x10200000";
         ShellResult r = execShell("am start --user " + userId
                 + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
-                + (dualLaunch ? " -f 0x10001000 " : " ")
-                + "-n " + comp);
+                + " -f " + flags + " -n " + comp);
+        boolean ok = r.code == 0 && !r.out.contains("Error:") && !r.out.contains("SecurityException");
         JSONObject o = new JSONObject();
-        o.put("ok", r.code == 0 && !r.out.contains("Error:"));
+        o.put("ok", ok);
         o.put("userId", userId);
         o.put("packageName", pkg);
         o.put("component", comp);
         o.put("dualLaunch", dualLaunch);
         o.put("output", r.out.trim());
+        if (!ok) {
+            o.put("error", r.out.trim());
+        }
         return o;
     }
 
     private static String resolveLauncherComponent(int userId, String pkg) throws Exception {
         ShellResult r = execShell("cmd package resolve-activity --brief --user " + userId
                 + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " + pkg);
-        for (String line : r.out.split("\n")) {
-            String t = line.trim();
-            if (t.contains("/") && !t.startsWith("priority=") && !t.startsWith("No activity")) {
-                return t;
+        if (!r.out.contains("SecurityException")) {
+            for (String line : r.out.split("\n")) {
+                String t = line.trim();
+                if (t.contains("/") && !t.startsWith("priority=") && !t.startsWith("No activity") && !t.contains(" ")) {
+                    return t;
+                }
             }
         }
         return "";
-    }
-
-    private static Set<String> listPackagesForUser(int userId, boolean thirdPartyOnly) throws Exception {
-        return listPackagesWithFlag(userId, thirdPartyOnly ? "-3" : "");
     }
 
     private static Set<String> listPackagesWithFlag(int userId, String flag) throws Exception {
@@ -500,6 +618,42 @@ public final class TwinSpaceHelper {
             }
         }
         return out;
+    }
+
+    /**
+     * Fallback package scanner using `dumpsys package` so even Managed Profiles with
+     * `no_debugging_features` (where `pm list packages --user 11` throws SecurityException)
+     * report accurate installed third-party packages.
+     */
+    private static Map<Integer, Set<String>> parseThirdPartyPackagesByUserFromDumpsys() throws Exception {
+        Map<Integer, Set<String>> byUser = new HashMap<>();
+        ShellResult r = execShell("dumpsys package");
+        String currentPkg = null;
+        boolean currentIsSystem = false;
+        Pattern userPat = Pattern.compile("^User\\s+(\\d+):.*installed=true.*");
+
+        for (String raw : r.out.split("\n")) {
+            String line = raw.trim();
+            if (line.startsWith("Package [")) {
+                int open = line.indexOf('[');
+                int close = line.indexOf(']', open + 1);
+                if (open >= 0 && close > open) {
+                    currentPkg = line.substring(open + 1, close).trim();
+                    currentIsSystem = false;
+                }
+            } else if (currentPkg != null && line.startsWith("pkgFlags=[") && line.contains("SYSTEM")) {
+                currentIsSystem = true;
+            } else if (currentPkg != null && !currentIsSystem && line.startsWith("User ")) {
+                Matcher m = userPat.matcher(line);
+                if (m.matches()) {
+                    int uid = Integer.parseInt(m.group(1));
+                    if (uid > 0) {
+                        byUser.computeIfAbsent(uid, k -> new HashSet<>()).add(currentPkg);
+                    }
+                }
+            }
+        }
+        return byUser;
     }
 
     private static Map<Integer, Map<String, Integer>> queryRunningPidsByUser() throws Exception {
@@ -547,6 +701,9 @@ public final class TwinSpaceHelper {
                 sr.userId = Integer.parseInt(m.group(1));
                 sr.name = m.group(2).trim();
                 sr.type = m.group(3).trim();
+                sr.flags = m.group(4) != null ? m.group(4).trim() : "";
+                sr.disabled = sr.flags.contains("DISABLED");
+                sr.quietMode = sr.flags.contains("QUIET_MODE");
                 String rest = m.group(5) != null ? m.group(5) : "";
                 sr.running = rest.contains("(running)");
                 sr.visible = rest.contains("(visible)");
@@ -567,6 +724,9 @@ public final class TwinSpaceHelper {
         int userId;
         String name;
         String type;
+        String flags;
+        boolean disabled;
+        boolean quietMode;
         boolean running;
         boolean visible;
     }

@@ -475,7 +475,7 @@ public final class MainActivity extends Activity {
             emptyCard.addView(eTitle);
 
             TextView eSub = new TextView(this);
-            eSub.setText("支持微信、小红书、微博、企业微信等第三方应用秒级双开，多个账号互不干扰。");
+            eSub.setText("支持微信、小红书、WhatsApp、微博、企业微信等第三方应用秒级双开，多个账号互不干扰。");
             eSub.setTextColor(UiKit.TEXT_SECONDARY);
             eSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             eSub.setGravity(Gravity.CENTER);
@@ -762,7 +762,7 @@ public final class MainActivity extends Activity {
         searchBox.addView(sIcon, siLp);
 
         final EditText searchInput = new EditText(this);
-        searchInput.setHint("搜索应用名称（如 微信、小红书、企业微信）");
+        searchInput.setHint("搜索应用名称（如 微信、小红书、WhatsApp）");
         searchInput.setHintTextColor(UiKit.TEXT_MUTED);
         searchInput.setTextColor(UiKit.TEXT_PRIMARY);
         searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -945,10 +945,14 @@ public final class MainActivity extends Activity {
                 quickOpen.setPadding(dp(13), dp(7), dp(13), dp(7));
                 quickOpen.setBackground(UiKit.rippleSurface(UiKit.ACCENT_BRAND, 0, 0, dp(12)));
                 quickOpen.setOnClickListener(v -> {
-                    boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, activeClonedUid, app.packageName, false);
-                    if (!ok) {
-                        Toast.makeText(MainActivity.this, "无法直接唤醒，请检查分身空间是否处于休眠状态", Toast.LENGTH_SHORT).show();
-                    }
+                    bgPool.submit(() -> {
+                        final boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, activeClonedUid, app.packageName, false);
+                        runOnUiThread(() -> {
+                            if (!ok) {
+                                Toast.makeText(MainActivity.this, "无法直接唤醒，请检查分身空间是否处于休眠状态", Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                    });
                 });
                 row.addView(quickOpen);
             }
@@ -1093,7 +1097,12 @@ public final class MainActivity extends Activity {
             openBtn.setBackground(UiKit.rippleSurface(space.badgeColor, 0, 0, dp(12)));
             openBtn.setOnClickListener(v -> {
                 dlg.dismiss();
-                TwinEngineClient.launchClonedApp(MainActivity.this, installedUserId, app.packageName, false);
+                bgPool.submit(() -> {
+                    final boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, installedUserId, app.packageName, false);
+                    if (!ok) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "无法直接唤醒，请确认所在空间未被锁定", Toast.LENGTH_SHORT).show());
+                    }
+                });
             });
             card.addView(openBtn);
         } else {
@@ -1536,14 +1545,16 @@ public final class MainActivity extends Activity {
 
     private void toggleSpaceRunning(final TwinEngineClient.SpaceStatus sp) {
         final boolean targetRunning = !sp.running;
+        if (sp.exists && sp.userId > 0) {
+            // Always update Android native Quiet Mode first so Work / Private profiles unfreeze cleanly
+            StandaloneProfileEngine.setProfileQuietMode(getApplicationContext(), sp.userId, !targetRunning);
+        }
         if (!snapshot.helperOnline) {
             if (sp.exists && sp.userId > 0) {
-                boolean ok = StandaloneProfileEngine.setProfileQuietMode(getApplicationContext(), sp.userId, !targetRunning);
                 Toast.makeText(this,
-                        ok ? (targetRunning ? "已唤醒「" + sp.title + "」" : "「" + sp.title + "」已开启休眠锁定")
-                           : "请在系统快捷开关中切换工作空间状态",
+                        targetRunning ? "已唤醒「" + sp.title + "」" : "「" + sp.title + "」已开启休眠锁定",
                         Toast.LENGTH_SHORT).show();
-                contentContainer.postDelayed(() -> refreshAll(false), 600);
+                contentContainer.postDelayed(() -> refreshAll(false), 700);
             } else {
                 promptActivateStandaloneEngine(null);
             }
@@ -1568,29 +1579,42 @@ public final class MainActivity extends Activity {
     }
 
     private void performCloneApp(final int userId, final String spaceKey, final TwinEngineClient.AppEntry app) {
-        if (!snapshot.helperOnline) {
-            if (snapshot.standaloneProfileReady) {
-                boolean dispatched = StandaloneProfileEngine.dispatchCloneApp(this, app.packageName, app.label, REQ_STANDALONE_OP);
-                if (!dispatched) {
-                    Toast.makeText(this, "无法启动独立分身安装器，请重新激活独立引擎", Toast.LENGTH_LONG).show();
-                }
-            } else {
-                promptActivateStandaloneEngine(app);
-            }
-            return;
-        }
+        Toast.makeText(this, "正在开启「" + app.label + "」分身...", Toast.LENGTH_SHORT).show();
         bgPool.submit(() -> {
+            boolean helperReady = snapshot != null && snapshot.helperOnline;
+            if (!helperReady) {
+                helperReady = OnDeviceHelperBootstrapper.ensureHelperRunning(getApplicationContext(), "clone_tap", 3500);
+            }
+            if (!helperReady) {
+                runOnUiThread(() -> {
+                    if (snapshot != null && snapshot.standaloneProfileReady) {
+                        boolean dispatched = StandaloneProfileEngine.dispatchCloneApp(
+                                MainActivity.this, app.packageName, app.label, REQ_STANDALONE_OP);
+                        if (!dispatched) {
+                            Toast.makeText(MainActivity.this, "无法启动独立分身安装器，请重新激活独立引擎", Toast.LENGTH_LONG).show();
+                        }
+                    } else {
+                        promptActivateStandaloneEngine(app);
+                    }
+                });
+                return;
+            }
             try {
                 JSONObject res = TwinEngineClient.cloneApp(userId, spaceKey, app.packageName);
                 final boolean ok = res != null && res.optBoolean("ok", false);
+                final String errMsg = res != null ? res.optString("error", res.optString("output")) : "";
+                if (!ok && "managed".equals(spaceKey) && snapshot != null && snapshot.standaloneProfileReady) {
+                    runOnUiThread(() -> StandaloneProfileEngine.dispatchCloneApp(
+                            MainActivity.this, app.packageName, app.label, REQ_STANDALONE_OP));
+                    return;
+                }
                 runOnUiThread(() -> {
                     if (ok) {
                         Toast.makeText(MainActivity.this,
-                                "已成功开启「" + app.label + "」分身", Toast.LENGTH_SHORT).show();
+                                "已成功开启「" + app.label + "」分身，点击打开即可登录", Toast.LENGTH_SHORT).show();
                         refreshAll(false);
                     } else {
-                        String msg = res != null ? res.optString("error", res.optString("output")) : "";
-                        Toast.makeText(MainActivity.this, "开启失败: " + msg, Toast.LENGTH_LONG).show();
+                        Toast.makeText(MainActivity.this, "开启失败: " + errMsg, Toast.LENGTH_LONG).show();
                     }
                 });
             } catch (Throwable t) {
@@ -1625,7 +1649,7 @@ public final class MainActivity extends Activity {
 
     private void launchInstance(final TwinEngineClient.ClonedInstance ci, final boolean dual) {
         bgPool.submit(() -> {
-            final boolean ok = TwinEngineClient.launchClonedApp(getApplicationContext(), ci.userId, ci.packageName, dual);
+            final boolean ok = TwinEngineClient.launchClonedApp(MainActivity.this, ci.userId, ci.packageName, dual);
             runOnUiThread(() -> {
                 if (ok) {
                     Toast.makeText(MainActivity.this,

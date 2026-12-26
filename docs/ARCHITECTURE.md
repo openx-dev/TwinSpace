@@ -14,9 +14,9 @@
 | **ADB / Shizuku 命令行** | `pm install-existing --user N` | 原生隔离、零拷贝 | 依赖电脑/Wi-Fi 调试激活，手机重启后失效 |
 | **Managed Profile Owner（本项目核心）** | `DevicePolicyManager` 工作资料管理员 | **100% 离线独立、零 Root、零改包、重启永久有效、原生安全** | 仅需首次 3 秒系统授权；单 Profile 支持双开（可扩展） |
 
-**TwinSpace v3.0.0** 采用 **「原生独立引擎为主 + 可选极客多开引擎为辅」** 的混合架构：
-- **默认独立模式（Standalone Mode）**：利用 Android 官方 `DevicePolicyManager` 创建并接管独立 Managed Profile，**零电脑、零 Wi-Fi、零 ADB、零 Root**，重启手机永久保留。
-- **可选极客模式（Multi-Space Helper Mode）**：若检测到本地 `127.0.0.1:29528` 运行了 `TwinSpaceHelper`（uid=2000），自动解锁三开/四开与零弹窗静默克隆能力。
+**TwinSpace v3.2.0** 采用 **「原生独立引擎 + 端侧免电脑自举多空间引擎」** 的双擎协同架构：
+- **默认独立模式（Standalone Mode）**：利用 Android 官方 `DevicePolicyManager`（配合 `ProvisioningActivity` 完整适配 Android 12–16 合规回调）创建并接管独立 Managed Profile，**零电脑、零 Wi-Fi、零 ADB、零 Root**，重启手机永久保留，默认开启跨空间联系人检索以兼容 WhatsApp 等社交应用。
+- **端侧自举多空间模式（Multi-Space Helper Mode）**：APK 内置 `twinspace_helper.dex.jar`，通过 `OnDeviceHelperBootstrapper` 与 `BootReceiver` 在开机或启动时自动零弹窗拉起本地 `127.0.0.1:29528` `TwinSpaceHelper`（uid=2000），无需连接电脑即可使用原生 `CLONE`（共享主相册与通讯录，适合小红书/WhatsApp/微信副号）、`MANAGED` 与 `PRIVATE` 三大分身空间。
 
 ---
 

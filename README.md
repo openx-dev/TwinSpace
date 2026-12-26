@@ -26,7 +26,8 @@
 
 ## 核心特性
 
-- **100% 独立离线运行（零电脑 / 零 Wi-Fi / 零 ADB / 零 Root）**：基于 Android 原生 **Managed Profile Owner（工作资料管理员）** 架构，首次激活后重启手机永久生效，随时随地一键离线克隆应用（完整支持 `base.apk` + 多 `split_*.apk`）。
+- **100% 独立离线运行（零电脑 / 零 Wi-Fi / 零 ADB / 零 Root）**：基于 Android 原生 **Managed Profile Owner（工作资料管理员）** 架构，首次激活后重启手机永久生效，随时随地一键离线克隆微信、小红书、WhatsApp 等应用（完整支持 `base.apk` + 多 `split_*.apk`）。
+- **端侧免电脑多空间自举（v3.2+）**：APK 内嵌轻量级 `TwinSpaceHelper (:29528)`，支持开机与冷启动零弹窗端侧自举，直接解锁 **应用双开（共享相册与通讯录，最适合小红书发图与 WhatsApp 匹配联系人）**、**工作空间（公私隔离一键免打扰）** 与 **隐私空间（独立密码上锁隐身）**。
 - **原生级安全零封号风险**：依托 Android 系统级多用户隔离机制，独立数据目录、独立权限、独立通知与剪贴板策略，绝不二次打包或篡改微信等应用的原始签名。
 - **桌面快捷方式 & 隐私锁**：支持将分身应用一键固定到系统主桌面，并支持跨空间安全锁与待机省电休眠（Quiet Mode）。
 - **纯净空间治理**：激活独立空间时自动隐藏冗余系统应用图标（如重复的图库、日历、计算器、浏览器等），保持桌面清爽。
@@ -123,10 +124,13 @@ TwinSpace/
 │   ├── res/                                 # 自适应图标、品牌 Logo、Device Admin 策略 XML
 │   └── src/im/openx/twinspace/
 │       ├── MainActivity.java                # 主界面（我的分身 / 添加分身 / 空间管理 / 智能顾问）
+│       ├── OnDeviceHelperBootstrapper.java  # 端侧免电脑零弹窗 TwinSpaceHelper 自举与热升级器
+│       ├── BootReceiver.java                # 开机与升级自动初始化接收器
+│       ├── ProvisioningActivity.java        # Android 12–16 工作资料合规激活处理器
 │       ├── StandaloneProfileEngine.java     # 独立分身引擎（Managed Profile 激活、跨空间调度、系统冗余清理）
 │       ├── StandaloneBridgeActivity.java    # 独立空间内执行器（流式克隆、卸载、隐藏/恢复）
 │       ├── TwinDeviceAdminReceiver.java     # Profile Owner 回调接收器
-│       ├── TwinEngineClient.java            # 混合客户端（优先独立模式，可选兼容 :29528 多空间）
+│       ├── TwinEngineClient.java            # 混合客户端（自动协同 :29528 多空间与独立 Profile Owner）
 │       ├── ProxyLaunchActivity.java         # 桌面快捷方式跨空间直达与安全锁代理
 │       └── UiKit.java                       # 零依赖原生设计系统、主题色板与矢量绘制工具
 ├── helper/

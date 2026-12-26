@@ -70,7 +70,7 @@ public final class ProxyLaunchActivity extends Activity {
 
     private void doLaunch(final int userId, final String pkg, final String label) {
         new Thread(() -> {
-            final boolean ok = TwinEngineClient.launchClonedApp(getApplicationContext(), userId, pkg, false);
+            final boolean ok = TwinEngineClient.launchClonedApp(ProxyLaunchActivity.this, userId, pkg, false);
             runOnUiThread(() -> {
                 if (!ok) {
                     Toast.makeText(ProxyLaunchActivity.this, "无法唤醒分身: " + label, Toast.LENGTH_SHORT).show();

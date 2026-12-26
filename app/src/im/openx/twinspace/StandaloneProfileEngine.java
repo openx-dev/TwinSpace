@@ -114,6 +114,11 @@ public final class StandaloneProfileEngine {
             try {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_DEBUGGING_FEATURES);
             } catch (Throwable ignored) {}
+            // Allow cross-profile contact lookup so messaging apps like WhatsApp in Managed Profile can find contacts
+            try {
+                dpm.setCrossProfileContactsSearchDisabled(admin, false);
+                dpm.setCrossProfileCallerIdDisabled(admin, false);
+            } catch (Throwable ignored) {}
 
             // Enable StandaloneBridgeActivity ONLY inside the Managed Profile so User 0 cross-profile intent resolves unambiguously!
             PackageManager pm = ctx.getPackageManager();
@@ -203,26 +208,31 @@ public final class StandaloneProfileEngine {
         }
     }
 
-    /** Checks whether any secondary profile (e.g., Managed Profile) already exists on the device. */
+    /** Finds an existing Managed Profile handle (explicitly skipping CLONE / PRIVATE profiles on Android 15+). */
     public static UserHandle findSecondaryProfileHandle(Context ctx) {
         try {
             LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
             if (la != null) {
+                UserHandle fallback = null;
                 for (UserHandle uh : la.getProfiles()) {
-                    if (TwinEngineClient.extractUserId(uh) > 0) {
-                        return uh;
+                    if (TwinEngineClient.extractUserId(uh) <= 0) continue;
+                    if (Build.VERSION.SDK_INT >= 35) {
+                        try {
+                            Object info = la.getLauncherUserInfo(uh);
+                            if (info != null) {
+                                String ut = String.valueOf(info.getClass().getMethod("getUserType").invoke(info)).toLowerCase();
+                                if (ut.contains("managed")) {
+                                    return uh;
+                                }
+                                if (ut.contains("clone") || ut.contains("private")) {
+                                    continue;
+                                }
+                            }
+                        } catch (Throwable ignored) {}
                     }
+                    if (fallback == null) fallback = uh;
                 }
-            }
-        } catch (Throwable ignored) {}
-        try {
-            UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
-            if (um != null) {
-                for (UserHandle uh : um.getUserProfiles()) {
-                    if (TwinEngineClient.extractUserId(uh) > 0) {
-                        return uh;
-                    }
-                }
+                if (fallback != null) return fallback;
             }
         } catch (Throwable ignored) {}
         return null;
@@ -234,7 +244,7 @@ public final class StandaloneProfileEngine {
 
     /**
      * Attempts to wake & repair an already-created Managed Profile whose Profile Owner
-     * never ran initializeManagedProfileOwner() by launching MainActivity inside that profile.
+     * never ran initializeManagedProfileOwner() by invoking ProvisioningActivity / MainActivity inside that profile.
      */
     public static boolean tryRepairStuckProfile(Context ctx) {
         try {
@@ -242,13 +252,21 @@ public final class StandaloneProfileEngine {
             if (profile == null) return false;
             LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
             if (la == null) return false;
-            ComponentName cn = new ComponentName(ctx.getPackageName(), MainActivity.class.getName());
-            la.startMainActivity(cn, profile, null, null);
-            return true;
+            String[] candidates = new String[]{
+                    ctx.getPackageName() + ".ProvisioningSuccessAlias",
+                    MainActivity.class.getName()
+            };
+            for (String cls : candidates) {
+                try {
+                    ComponentName cn = new ComponentName(ctx.getPackageName(), cls);
+                    la.startMainActivity(cn, profile, null, null);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable t) {
             Log.w(TAG, "tryRepairStuckProfile failed: " + t.getMessage());
-            return false;
         }
+        return false;
     }
 
     /** Opens Android's Accounts / Work Profile settings so the user can remove a stuck DISABLED profile. */
@@ -315,7 +333,12 @@ public final class StandaloneProfileEngine {
     /** Dispatches a 100% offline standalone app clone into the Managed Profile. */
     public static boolean dispatchCloneApp(Activity activity, String packageName, String label, int requestCode) {
         try {
-            ArrayList<String> apkPaths = collectApkPaths(activity, packageName);
+            ArrayList<String> apkPaths = new ArrayList<>();
+            try {
+                apkPaths = collectApkPaths(activity, packageName);
+            } catch (Throwable pathWarn) {
+                Log.w(TAG, "collectApkPaths non-fatal fallback (installExistingPackage will be used): " + pathWarn.getMessage());
+            }
             Intent intent = new Intent(ACTION_STANDALONE_WORK);
             intent.addCategory(Intent.CATEGORY_DEFAULT);
             intent.putExtra(EXTRA_OP, OP_CLONE);
